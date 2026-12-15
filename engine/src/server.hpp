@@ -88,6 +88,7 @@ class Server {
   std::uint64_t snapshot_seq_ = 0;
   std::uint64_t snapshot_started_ns_ = 0;
   std::string segment_;  // journal file currently appended to
+  bool journaling_ = false;  // appending inputs (off: no journal, or safety valve tripped)
   SessionId first_session_ = 1;
 
   std::atomic<bool> running_{true};

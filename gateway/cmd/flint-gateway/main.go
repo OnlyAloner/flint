@@ -37,6 +37,9 @@ func main() {
 		maxQty      = flag.Uint64("max-qty", 10_000, "max visitor order quantity (lots)")
 		maxOpen     = flag.Int("max-open", 10, "max pending+resting orders per visitor")
 		apiRate     = flag.Float64("api-rate", 5, "visitor API requests per second per IP")
+		apiGlobal   = flag.Float64("api-global-rate", 300, "visitor API requests per second, all clients together")
+		wsAccept    = flag.Float64("ws-accept-rate", 20, "new WebSocket sessions per second, all clients together")
+		volRate     = flag.Float64("volume-rate", 2_000_000, "visitor order volume in lots per second, all visitors together")
 		logLevel    = flag.String("log-level", "info", "debug | info | warn | error")
 		healthcheck = flag.Bool("healthcheck", false, "probe http://<--http>/healthz and exit 0 if healthy, 1 otherwise")
 	)
@@ -59,6 +62,9 @@ func main() {
 		MaxQty:        *maxQty,
 		MaxOpenOrders: *maxOpen,
 		APIRate:       *apiRate,
+		APIGlobalRate: *apiGlobal,
+		WSAcceptRate:  *wsAccept,
+		VolumeRate:    *volRate,
 		APIBurst:      int(2 * *apiRate),
 		RealIPHeader:  *realIP,
 		Logger:        log,

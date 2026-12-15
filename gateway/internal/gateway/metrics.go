@@ -22,6 +22,7 @@ type metrics struct {
 	wsSlowDropped   atomic.Uint64
 	deltas          atomic.Uint64
 	rateLimited     atomic.Uint64
+	shed            atomic.Uint64 // refused by a global gate
 
 	// Latest engine Stats.
 	statP50, statP99, statP999, statMax atomic.Uint32
@@ -132,6 +133,8 @@ func writeMetrics(w io.Writer, m *metrics, rtt []uint64, rttCount uint64, rttSum
 	m.apiMu.Unlock()
 	p("flint_api_rate_limited_total", "counter", "Visitor API requests refused by the per-IP rate limit.")
 	fmt.Fprintf(w, "flint_api_rate_limited_total %d\n", m.rateLimited.Load())
+	p("flint_shed_total", "counter", "Requests and WebSocket sessions refused by a global load-shedding gate.")
+	fmt.Fprintf(w, "flint_shed_total %d\n", m.shed.Load())
 
 	p("go_goroutines", "gauge", "Number of goroutines.")
 	fmt.Fprintf(w, "go_goroutines %d\n", runtime.NumGoroutine())

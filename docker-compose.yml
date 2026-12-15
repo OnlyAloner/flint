@@ -13,13 +13,29 @@ services:
     restart: unless-stopped
     command: ["--snapshot-mb", "${FLINT_SNAPSHOT_MB:-256}"]
     volumes: ["${FLINT_JOURNAL_DIR:-journal}:/data"]
+    # Loopback only: for local tools (loadgen, the ops watchdog). Not public.
+    ports: ["${FLINT_ENGINE_PORT:-127.0.0.1:9130}:9130"]
+    # The engine is what must never stall: first claim on CPU, last to be
+    # OOM-killed. Its memory includes the journal when it lives on tmpfs.
+    cpu_shares: 8192
+    oom_score_adj: -800
+    mem_limit: ${FLINT_ENGINE_MEM:-6g}
+    pids_limit: 128
     logging: *logging
 
   gateway:
     build: ./gateway
     image: flint-gateway
     restart: unless-stopped
-    command: ["-max-qty", "${FLINT_MAX_QTY:-10000}"]
+    command: ["-max-qty", "${FLINT_MAX_QTY:-10000}", "-max-ws", "${FLINT_MAX_WS:-300}",
+              "-ws-accept-rate", "${FLINT_WS_ACCEPT_RATE:-20}", "-api-global-rate", "${FLINT_API_GLOBAL_RATE:-300}",
+              "-volume-rate", "${FLINT_VOLUME_RATE:-2000000}"]
+    # The only public-facing piece: hard caps, so a flood costs at most this
+    # much of the host, and it is the first thing the OOM killer takes.
+    cpus: ${FLINT_GATEWAY_CPUS:-4}
+    mem_limit: ${FLINT_GATEWAY_MEM:-2g}
+    oom_score_adj: 800
+    pids_limit: 512
     environment:
       FLINT_ENGINE_ADDR: engine:9130
       FLINT_HTTP_ADDR: 0.0.0.0:8830
@@ -43,9 +59,14 @@ services:
     command: ["-rate", "${FLINT_BOT_RATE:-1500}", "-makers", "${FLINT_BOT_MAKERS:-3}", "-levels", "${FLINT_BOT_LEVELS:-10}", "-taker-share", "${FLINT_TAKER_SHARE:-0.25}", "-takers", "${FLINT_BOT_CROWD:-3}", "-informed", "${FLINT_BOT_INFORMED:-2}"]
     deploy:
       replicas: ${FLINT_BOTS:-1}  # independent bot processes; rate is per process
+    stop_grace_period: 3s
+    cpu_shares: 4096
+    cpus: ${FLINT_BOTS_CPUS:-12}
+    mem_limit: ${FLINT_BOTS_MEM:-3g}
+    oom_score_adj: -500
+    pids_limit: 256
     depends_on:
       engine: { condition: service_healthy }
-      gateway: { condition: service_started }
     logging: *logging
 
 volumes:

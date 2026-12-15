@@ -74,6 +74,15 @@ func (g *Gateway) closeAllClients() {
 // deltas and the visitor's private order events.
 func (g *Gateway) ServeWS(w http.ResponseWriter, r *http.Request) {
 	ip := g.clientIP(r)
+	// Every new session costs a full snapshot (~150 KB of JSON): cap the
+	// rate of new sessions globally so connect/disconnect churn cannot burn
+	// the gateway's CPU and bandwidth.
+	if !g.wsGate.allow("*", time.Now()) {
+		g.metrics.shed.Add(1)
+		w.Header().Set("Retry-After", "2")
+		writeError(w, http.StatusServiceUnavailable, "busy, try again in a moment")
+		return
+	}
 	g.mu.Lock()
 	switch {
 	case len(g.clients) >= g.cfg.MaxWSClients:

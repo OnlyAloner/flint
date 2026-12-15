@@ -74,10 +74,17 @@ func (g *Gateway) recoverer(next http.Handler) http.Handler {
 	})
 }
 
-// limited applies the per-IP token bucket.
+// limited applies the global and the per-IP token buckets.
 func (g *Gateway) limited(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !g.limiter.allow(g.clientIP(r), time.Now()) {
+		now := time.Now()
+		if !g.apiGate.allow("*", now) {
+			g.metrics.shed.Add(1)
+			w.Header().Set("Retry-After", "1")
+			writeError(w, http.StatusServiceUnavailable, "busy: too many requests overall, try again")
+			return
+		}
+		if !g.limiter.allow(g.clientIP(r), now) {
 			g.metrics.rateLimited.Add(1)
 			w.Header().Set("Retry-After", "1")
 			writeError(w, http.StatusTooManyRequests, "slow down: too many requests")

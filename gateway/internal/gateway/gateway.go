@@ -57,6 +57,13 @@ type Config struct {
 	MaxOpenOrders int     // per visitor, pending + resting; default 10
 	PriceBand     float64 // limit price within ±band of reference; default 0.10
 
+	// Global (all clients together) limits. Per-IP limits trust the client
+	// address, which a forged proxy header can fake; these do not depend on
+	// who is asking and keep the gateway's own cost bounded under a flood.
+	WSAcceptRate  float64 // new WebSocket sessions per second; default 20
+	APIGlobalRate float64 // visitor API requests per second; default 300
+	VolumeRate    float64 // visitor order volume, lots per second, all visitors; default 2 000 000
+
 	// RealIPHeader names a header carrying the client IP set by a trusted
 	// reverse proxy (e.g. CF-Connecting-IP). It is honoured only for
 	// requests that arrive from a loopback or private address.
@@ -85,6 +92,9 @@ func (c *Config) defaults() {
 	setDefault(&c.APIBurst, 10)
 	setDefault(&c.MaxQty, 10_000)
 	setDefault(&c.MaxOpenOrders, 10)
+	setDefault(&c.WSAcceptRate, 20)
+	setDefault(&c.APIGlobalRate, 300)
+	setDefault(&c.VolumeRate, 2_000_000)
 	setDefault(&c.PriceBand, 0.10)
 	if c.Logger == nil {
 		c.Logger = slog.Default()
@@ -114,6 +124,9 @@ type Gateway struct {
 	sess    *client.Session
 	metrics *metrics
 	limiter *rateLimiter
+	wsGate  *rateLimiter // global, key "*"
+	apiGate *rateLimiter // global, key "*"
+	volume  *volumeBudget
 
 	mu          sync.Mutex
 	connected   bool // engine session is up
@@ -140,6 +153,9 @@ func New(cfg Config) *Gateway {
 		log:      cfg.Logger,
 		metrics:  newMetrics(),
 		limiter:  newRateLimiter(cfg.APIRate, float64(cfg.APIBurst)),
+		wsGate:   newRateLimiter(cfg.WSAcceptRate, 2*cfg.WSAcceptRate),
+		apiGate:  newRateLimiter(cfg.APIGlobalRate, 2*cfg.APIGlobalRate),
+		volume:   newVolumeBudget(cfg.VolumeRate, max(cfg.VolumeRate, float64(cfg.MaxQty))),
 		clients:  make(map[*wsClient]struct{}),
 		perIP:    make(map[string]int),
 		visitors: make(map[string]*visitor),

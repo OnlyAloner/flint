@@ -59,3 +59,31 @@ func (l *rateLimiter) gcLocked(now time.Time, idle time.Duration) {
 		}
 	}
 }
+
+// volumeBudget is a single token bucket measured in lots: every visitor order
+// spends its quantity. It bounds how much of the book visitors can sweep per
+// second, all of them together, whatever their addresses.
+type volumeBudget struct {
+	mu          sync.Mutex
+	rate, burst float64
+	tokens      float64
+	last        time.Time
+}
+
+func newVolumeBudget(rate, burst float64) *volumeBudget {
+	return &volumeBudget{rate: rate, burst: burst, tokens: burst}
+}
+
+func (b *volumeBudget) take(n float64, now time.Time) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.last.IsZero() {
+		b.tokens = min(b.burst, b.tokens+now.Sub(b.last).Seconds()*b.rate)
+	}
+	b.last = now
+	if b.tokens < n {
+		return false
+	}
+	b.tokens -= n
+	return true
+}

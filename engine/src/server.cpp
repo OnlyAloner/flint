@@ -165,6 +165,7 @@ void Server::recover() {
   }
   out_.publish();
   journal_.sync();
+  journaling_ = true;
 }
 
 // Background snapshot, the Redis BGSAVE way. On the matching thread, between
@@ -254,7 +255,7 @@ void Server::matching_loop() {
     if ((m = in_.front()) != nullptr) {
       const std::uint64_t ts = wall_ns();  // one wall-clock read per batch
       do {
-        if (journal_.is_open()) journal_.append(m->session, m->data, m->len);
+        if (journaling_) journal_.append(m->session, m->data, m->len);
         const std::uint64_t c0 = __rdtsc();
         engine_.apply(m->session, reinterpret_cast<const std::byte*>(m->data), m->len, ts);
         const std::uint64_t c1 = __rdtsc();
@@ -265,8 +266,18 @@ void Server::matching_loop() {
       if (cfg_.conflate) engine_.end_batch();
       flush_batch();
       idle_since = 0;
-      if (journal_.is_open() && journal_.bytes_written() > std::max(cfg_.snapshot_bytes, snapshot_backoff_))
-        take_snapshot();  // returns at once; serialization runs in a forked child
+      if (journaling_ && journal_.bytes_written() > std::max(cfg_.snapshot_bytes, snapshot_backoff_))
+        take_snapshot();
+      // Safety valve: if snapshots keep failing, the current segment grows
+      // without bound (and with the journal on tmpfs, that is RAM). Past 8x
+      // the snapshot size, stop journaling and keep trading: losing
+      // durability for the rest of this run beats taking the host down.
+      if (journaling_ && journal_.bytes_written() > 8 * cfg_.snapshot_bytes) {
+        journal_.sync();
+        journaling_ = false;
+        std::fprintf(stderr, "flint: JOURNAL SUSPENDED at seq=%llu: segment passed %llu MiB, snapshots failing\n",
+                     (unsigned long long)engine_.in_seq(), (unsigned long long)(8 * cfg_.snapshot_bytes >> 20));
+      }  // returns at once; serialization runs in a forked child
     }
 
     const std::uint64_t now = __rdtsc();

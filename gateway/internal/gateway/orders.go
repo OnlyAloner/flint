@@ -177,6 +177,10 @@ func (g *Gateway) PlaceOrder(visitorID string, req orderRequest) (string, error)
 	if len(v.orders) >= g.cfg.MaxOpenOrders {
 		return "", errf(http.StatusConflict, "at most %d open orders", g.cfg.MaxOpenOrders)
 	}
+	if !g.volume.take(float64(req.Qty), time.Now()) {
+		g.metrics.shed.Add(1)
+		return "", errf(http.StatusServiceUnavailable, "market busy: visitor volume limit reached, try again in a second")
+	}
 
 	g.nextTag++
 	o := &vorder{ref: g.nextTag, v: v, sym: req.Sym, side: side, typ: typ, price: req.Price,
