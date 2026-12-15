@@ -18,6 +18,7 @@ services:
     build: ./gateway
     image: flint-gateway
     restart: unless-stopped
+    command: ["-max-qty", "${FLINT_MAX_QTY:-10000}"]
     environment:
       FLINT_ENGINE_ADDR: engine:9130
       FLINT_HTTP_ADDR: 0.0.0.0:8830
