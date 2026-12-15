@@ -4,6 +4,9 @@ A low-latency exchange core: a **C++20 matching engine** with a write-ahead
 input journal, a **Go gateway** that streams its binary market data to the
 browser, synthetic market makers and takers, and a live trading terminal.
 
+**Live demo: [flint.onlyalonery.uz](https://flint.onlyalonery.uz)** — synthetic market makers and takers
+trade three instruments; you can place orders too (simulated, no real money).
+
 ![Flint terminal](docs/img/ui-desktop.png)
 
 - **11.7 M inputs/s** on one core through the full engine (decode → validate →
@@ -66,6 +69,10 @@ flow around a drifting mid — 57 % new orders (8 % marketable), 35 % cancels
 | rest N makers, sweep with one IOC | ~11–12 ns per order (N = 1…256) |
 | best price after the top level empties, next level 250 k ticks away | 1.7 ns |
 | SPSC ring push + pop | 2.4 ns |
+
+The live demo shows higher per-input numbers (hundreds of ns): at ~1.5 k
+msg/s without `--busy-poll` the threads park between messages, so every input
+starts with cold caches. Under load they stay hot, as below.
 
 **Over TCP** (gateway `flint-loadgen`, loopback, round trip NewOrder → Ack):
 see [`gateway/LOADGEN.txt`](gateway/LOADGEN.txt).

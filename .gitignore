@@ -2,3 +2,4 @@ build*/
 *.journal
 /gateway/bin/
 .DS_Store
+.env
