@@ -66,6 +66,19 @@ class Engine {
     return in_seq_;
   }
 
+  // Market-data conflation: with it on, BookLevel updates are held back until
+  // end_batch() and each touched level is published once with its final
+  // state. Trades and all private messages are never conflated.
+  void set_conflate(bool on) {
+    for (auto& b : books_) b->set_conflate(on);
+  }
+  void end_batch() {
+    for (auto& b : books_) {
+      cur_symbol_ = b->symbol();
+      b->publish_levels();
+    }
+  }
+
   void emit_stats(const StatsSnapshot& s, std::uint64_t ts_ns) {
     auto m = out<wire::Stats>(wire::kStats);
     m.o.ts_ns = ts_ns;

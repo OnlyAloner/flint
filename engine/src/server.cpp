@@ -262,6 +262,7 @@ void Server::matching_loop() {
         in_.pop();
       } while (++n < cfg_.batch && (m = in_.front()) != nullptr);
       msgs_window += n;
+      if (cfg_.conflate) engine_.end_batch();
       flush_batch();
       idle_since = 0;
       if (journal_.is_open() && journal_.bytes_written() > std::max(cfg_.snapshot_bytes, snapshot_backoff_))
@@ -358,8 +359,22 @@ void Server::io_loop() {
   ev.data.u64 = ~0ull;  // wakeup eventfd
   ::epoll_ctl(ep, EPOLL_CTL_ADD, wake_io_fd_, &ev);
 
-  std::unordered_map<SessionId, Conn> conns;
+  std::unordered_map<SessionId, Conn> conns;  // owns the connections (node-stable)
+  std::vector<Conn*> by_id;                    // session id -> Conn*, O(1) on the hot path
   std::unordered_set<SessionId> md_subs, stats_subs;
+  std::vector<Conn*> md_list, stats_list;      // flat copies of the sets for fan-out
+  // Market data is the bulk of the output and identical for every
+  // subscriber: consecutive frames are gathered here and appended to each
+  // subscriber's buffer with one copy per batch instead of one per frame.
+  std::vector<std::byte> md_batch;
+  md_batch.reserve(512 * 1024);
+  auto conn_of = [&](SessionId s) -> Conn* { return s < by_id.size() ? by_id[s] : nullptr; };
+  auto rebuild_lists = [&] {
+    md_list.clear();
+    stats_list.clear();
+    for (SessionId s : md_subs) md_list.push_back(conn_of(s));
+    for (SessionId s : stats_subs) stats_list.push_back(conn_of(s));
+  };
   std::deque<SessionId> pending_disconnects;  // waiting for inbound ring space
   SessionId next_session = first_session_;
 
@@ -369,8 +384,10 @@ void Server::io_loop() {
     if (cfg_.verbose) std::fprintf(stderr, "flint: session %u closed (%s)\n", s, why);
     ::close(it->second.fd);
     conns.erase(it);
+    if (s < by_id.size()) by_id[s] = nullptr;
     md_subs.erase(s);
     stats_subs.erase(s);
+    rebuild_lists();
     connections_.store(std::uint32_t(conns.size()), std::memory_order_relaxed);
     pending_disconnects.push_back(s);
   };
@@ -470,6 +487,8 @@ void Server::io_loop() {
           Conn& c = conns[s];
           c.fd = fd;
           c.session = s;
+          if (by_id.size() <= s) by_id.resize(std::size_t(s) + 1024, nullptr);
+          by_id[s] = &c;
           c.rbuf.resize(kReadBuf);
           epoll_event cev{};
           cev.events = EPOLLIN | EPOLLRDHUP;
@@ -521,32 +540,49 @@ void Server::io_loop() {
     }
 
     // 3. Drain engine output and route it.
+    auto flush_md = [&] {
+      if (md_batch.empty()) return;
+      for (Conn* c : md_list) queue_write(*c, md_batch.data(), md_batch.size());
+      md_batch.clear();
+    };
     for (unsigned k = 0; k < 65536; ++k) {
       const OutMsg* m = out_.front();
       if (!m) break;
       active = true;
-      if (m->target == kTargetMarketData || m->target == kTargetStats) {
-        auto& subs = m->target == kTargetMarketData ? md_subs : stats_subs;
-        for (SessionId s : subs) queue_write(conns[s], m->data, m->len);
-      } else if (auto it = conns.find(m->target); it != conns.end()) {
-        Conn& c = it->second;
+      if (m->target == kTargetMarketData) {
+        if (!md_list.empty()) {
+          md_batch.insert(md_batch.end(), m->data, m->data + m->len);
+          if (md_batch.size() >= 256 * 1024) flush_md();
+        }
+      } else if (m->target == kTargetStats) {
+        for (Conn* c : stats_list) queue_write(*c, m->data, m->len);
+      } else if (Conn* cp = conn_of(m->target)) {
+        Conn& c = *cp;
+        // Keep each connection's stream in engine order: market data gathered
+        // so far goes out before this private frame.
+        if (c.market_data || m->data[2] == std::byte{wire::kHelloAck}) flush_md();
         if (m->data[2] == std::byte{wire::kHelloAck}) {
           // Subscriptions start exactly here in the output stream: the
           // snapshot that follows and every later delta are consistent.
           const auto ack = wire::read<wire::HelloAck>(m->data);
-          if (ack.flags & wire::kFlagMarketData) md_subs.insert(c.session);
+          if (ack.flags & wire::kFlagMarketData) {
+            md_subs.insert(c.session);
+            c.market_data = true;
+          }
           if (ack.flags & wire::kFlagStats) stats_subs.insert(c.session);
+          rebuild_lists();
         }
         queue_write(c, m->data, m->len);
       }
       out_.pop();
     }
+    flush_md();
 
     // 4. Flush socket writes.
     for (SessionId s : dirty) {
-      auto it = conns.find(s);
-      if (it == conns.end()) continue;
-      Conn& c = it->second;
+      Conn* cp = conn_of(s);
+      if (!cp) continue;
+      Conn& c = *cp;
       c.in_dirty = false;
       if (c.doomed) {
         close_conn(s, "slow consumer");
@@ -570,7 +606,8 @@ void Server::io_loop() {
       if (c.woff == c.wbuf.size()) {
         c.wbuf.clear();
         c.woff = 0;
-      } else if (c.woff > (1u << 20)) {
+      } else if (c.woff > c.wbuf.size() - c.woff) {
+        // Compact only once the sent prefix outweighs what is left to move.
         c.wbuf.erase(c.wbuf.begin(), c.wbuf.begin() + std::ptrdiff_t(c.woff));
         c.woff = 0;
       }
@@ -594,6 +631,7 @@ void Server::io_loop() {
 
 void Server::run() {
   recover();
+  engine_.set_conflate(cfg_.conflate);
   first_session_ = engine_.max_session() + 1;  // before the matching thread owns the engine
   std::thread match([this] { matching_loop(); });
   std::thread io([this] {

@@ -119,7 +119,7 @@ class OrderBook {
     } else {
       release(o);
     }
-    flush_levels();
+    end_command();
   }
 
   void cancel(SessionId session, std::uint64_t tag, OrderId id) {
@@ -127,7 +127,7 @@ class OrderBook {
     if (!o) return listener_.on_reject(session, tag, symbol_, RejectReason::UnknownOrder);
     if (o->session != session) return listener_.on_reject(session, tag, symbol_, RejectReason::NotOwner);
     cancel_resting(*o, CancelReason::User);
-    flush_levels();
+    end_command();
   }
 
   void modify(SessionId session, std::uint64_t tag, OrderId id, Price new_price, Qty new_qty) {
@@ -145,7 +145,7 @@ class OrderBook {
       o.qty = new_qty;
       mark_dirty(o.side, o.price);
       listener_.on_modify(session, tag, o, true);
-      flush_levels();
+      end_command();
       return;
     }
 
@@ -160,7 +160,7 @@ class OrderBook {
     } else {
       release(o);
     }
-    flush_levels();
+    end_command();
   }
 
   // Cancel every resting order owned by `session` (cancel-on-disconnect).
@@ -180,7 +180,7 @@ class OrderBook {
         p = map.next_at_or_above(std::uint32_t(p) + 1);
       }
     }
-    flush_levels();
+    end_command();
   }
 
   // Visit every non-empty level: fn(Side, Price, const Level&). Bids best
@@ -198,6 +198,11 @@ class OrderBook {
   void for_each_order(Side s, Price p, Fn&& fn) const {
     for (std::uint32_t i = levels(s)[std::size_t(p)].head; i != kNullIndex; i = pool_[i].next) fn(pool_[i]);
   }
+
+  // Conflation (see end_command): publish level updates only on
+  // publish_levels() instead of after every command.
+  void set_conflate(bool on) noexcept { conflate_ = on; }
+  void publish_levels() { flush_levels(); }
 
   // ---- snapshot -----------------------------------------------------------
   // Captures everything that influences future outputs: the generation of
@@ -302,6 +307,16 @@ class OrderBook {
       lv.dirty = true;
       dirty_.push_back({s, p});
     }
+  }
+
+  // Level updates are published at the end of every command, or — with
+  // conflation on — only when the owner calls flush_levels(), e.g. once per
+  // batch of inputs: a level touched by 50 commands in a batch produces one
+  // update with its final state. Updates carry absolute state, so a
+  // conflated stream is exactly as correct, just with fewer intermediate
+  // states.
+  void end_command() {
+    if (!conflate_) flush_levels();
   }
 
   void flush_levels() {
@@ -427,6 +442,7 @@ class OrderBook {
   Price best_bid_ = -1;
   Price best_ask_ = -1;
   std::vector<DirtyLevel> dirty_;
+  bool conflate_ = false;
 };
 
 }  // namespace flint

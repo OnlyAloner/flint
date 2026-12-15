@@ -24,6 +24,7 @@ struct ServerConfig {
   std::uint64_t snapshot_bytes = 256ull << 20;  // rotate the journal past this size
   Durability durability = Durability::Write;
   bool busy_poll = false;
+  bool conflate = true;  // conflate BookLevel updates per batch of inputs
   int cpu_match = -1;
   int cpu_io = -1;
   unsigned batch = 256;

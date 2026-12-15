@@ -72,6 +72,22 @@ Dekker-style handshake (sleep flag + `seq_cst` fence on both sides), with a
 timeout as a safety net. `--busy-poll` never parks — the lowest latency, two
 cores at 100 %. `--cpu-match` / `--cpu-io` pin the threads.
 
+**Fan-out.** Market data is the bulk of the output and identical for every
+subscriber, so consecutive frames are gathered into one batch and appended
+to each subscriber's buffer with a single copy (private frames to a
+subscriber flush the batch first, keeping each connection in engine order).
+Session lookups on the hot path are a flat `session → Conn*` vector, not a
+hash map. Together this took the I/O thread from 100 % to ~60 % at 2.7 M
+inputs/s.
+
+**Conflation.** Each `BookLevel` carries the absolute state of a level, so a
+consumer only needs the latest one. By default the book holds level updates
+back for the whole batch (up to 256 inputs) and publishes each touched level
+once, with its final state; trades and every private message still go out
+one by one. Without it, at ~3 M inputs/s the feed was ~7 M level updates/s,
+more than the Go consumers could read, and the engine disconnected them as
+slow consumers. `--no-conflate` restores one update per level per input.
+
 ## 4. Durability: journal first, then publish
 
 The journal stores **inputs**, not state. Because the engine is

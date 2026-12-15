@@ -217,3 +217,24 @@ TEST_F(BookTest, CancelSessionRemovesOnlyThatSession) {
   EXPECT_EQ(book.level(Side::Buy, 100).count, 1u);
   EXPECT_EQ(book.best_ask(), 120);
 }
+
+TEST(Conflation, OneUpdatePerLevelWithFinalState) {
+  Recorder a, b;
+  OrderBook<Recorder> plain(1, 1000, 256, a), conflated(1, 1000, 256, b);
+  conflated.set_conflate(true);
+  for (auto* bk : {&plain, &conflated}) {
+    for (int i = 0; i < 20; ++i) bk->add(1, 0, Side::Sell, OrdType::Limit, Tif::Gtc, 101 + i % 3, 5);
+    bk->add(2, 0, Side::Buy, OrdType::Limit, Tif::Ioc, 101, 12);
+  }
+  EXPECT_TRUE(b.of(Event::Level).empty());  // held back until published
+  EXPECT_EQ(b.of(Event::Trade).size(), a.of(Event::Trade).size());  // trades never wait
+  conflated.publish_levels();
+  const auto lv = b.of(Event::Level);
+  ASSERT_EQ(lv.size(), 3u);  // 101, 102, 103 once each
+  for (const auto& e : lv) {
+    const Level& ref = plain.level(Side::Sell, e.price);
+    EXPECT_EQ(e.qty, ref.total) << e.price;
+    EXPECT_EQ(e.leaves, ref.count) << e.price;
+  }
+  EXPECT_GT(a.of(Event::Level).size(), 20u);
+}

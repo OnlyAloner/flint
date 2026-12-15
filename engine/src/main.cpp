@@ -26,6 +26,7 @@ void on_signal(int) {
                "  --durability MODE      none | write | fsync   (write)\n"
                "  --snapshot-mb N        snapshot + rotate the journal past N MiB (256)\n"
                "  --busy-poll            never sleep (lowest latency, burns 2 cores)\n"
+               "  --no-conflate          one BookLevel per level per input (default: per batch)\n"
                "  --cpu-match N          pin matching thread to cpu N\n"
                "  --cpu-io N             pin I/O thread to cpu N\n"
                "  --verbose              per-second stats and session log on stderr\n");
@@ -56,6 +57,7 @@ int main(int argc, char** argv) {
       else if (m == "fsync") cfg.durability = flint::Durability::Fsync;
       else usage(2);
     } else if (a == "--busy-poll") cfg.busy_poll = true;
+    else if (a == "--no-conflate") cfg.conflate = false;
     else if (a == "--cpu-match") cfg.cpu_match = std::atoi(next());
     else if (a == "--cpu-io") cfg.cpu_io = std::atoi(next());
     else if (a == "--verbose" || a == "-v") cfg.verbose = true;

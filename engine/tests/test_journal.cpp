@@ -1,4 +1,10 @@
 #include <gtest/gtest.h>
+
+// GCC inlines Engine::apply into these tests and reports a read past a
+// 40-byte NewOrder on the Modify branch; the length check in apply rules that
+// path out, which the optimizer cannot see. False positive, tests only.
+#pragma GCC diagnostic ignored "-Warray-bounds"
+#pragma GCC diagnostic ignored "-Wstringop-overread"
 #include <unistd.h>
 
 #include <array>
@@ -113,9 +119,7 @@ TEST(Journal, ReplayRebuildsIdenticalBook) {
       m.qty = 1 + rng() % 20;
       m.tif = std::uint8_t(rng() % 4 == 0 ? 1 : 0);
       w.append(1, &m, sizeof m);
-      std::array<std::byte, wire::kMaxFrame> frame{};  // like a receive buffer
-      std::memcpy(frame.data(), &m, sizeof m);
-      live.apply(1, frame.data(), sizeof m, 0);
+      live.apply(1, reinterpret_cast<const std::byte*>(&m), sizeof m, 0);
     }
   }
   Engine<NullSink> rebuilt(EngineConfig{1, 1000, 4096}, sink);

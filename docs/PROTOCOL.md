@@ -171,9 +171,11 @@ Reasons: `1` unknown symbol, `2` bad price, `3` bad qty, `4` unknown order,
 | 48  | u32  | order_count |
 | 52  | u32  | reserved |
 
-Updates are emitted once per input (a sweep through 5 levels yields one update
-per touched level, after all its trades). Levels carry absolute values, so a
-lost update is healed by the next one for the same level.
+Updates are conflated: by default the engine publishes each touched level
+once per batch of inputs (up to 256), with its final state, after the
+batch's trades; with `--no-conflate`, once per input. Levels carry absolute
+values, so conflation loses only intermediate states, and a lost update is
+healed by the next one for the same level. Trades are never conflated.
 
 ### 0x34 SnapshotEnd (32 bytes)
 | off | type | field |
