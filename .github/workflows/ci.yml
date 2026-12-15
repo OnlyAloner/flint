@@ -33,6 +33,14 @@ jobs:
         if: matrix.name == 'release'
         working-directory: engine/build
         run: ./flint-bench 2000000
+      - uses: actions/setup-go@v5
+        if: matrix.name == 'release'
+        with:
+          go-version-file: gateway/go.mod
+      - name: protocol conformance (Go suite against the C++ engine)
+        if: matrix.name == 'release'
+        working-directory: gateway
+        run: FLINT_ENGINE_BIN=$GITHUB_WORKSPACE/engine/build/flint-engine go test -v ./internal/conformance
 
   gateway:
     runs-on: ubuntu-24.04
