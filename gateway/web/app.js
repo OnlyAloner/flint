@@ -204,7 +204,8 @@ function onOrderEvent(m) {
         S.fills.unshift(m.fill);
         if (S.fills.length > MAX_FILLS) S.fills.length = MAX_FILLS;
         const f = m.fill;
-        formMsg(`${tag} filled ${fmtInt(f.qty)} @ ${fmtPx(S.sym.get(f.sym), f.price)} (${f.liq})`, 'ok');
+        const px = f.n > 1 ? `avg ${fmtPx(S.sym.get(f.sym), f.avg, true)} in ${fmtInt(f.n)} fills` : fmtPx(S.sym.get(f.sym), f.price);
+        formMsg(`${tag} filled ${fmtInt(f.qty)} @ ${px} (${f.liq})`, 'ok');
       }
       break;
     case 'reject':
@@ -807,7 +808,7 @@ function renderMine() {
   } else if (mineTab === 'fills') {
     for (const f of S.fills.slice(0, 100)) {
       html += `<div class="mr"><span>${fmtClock(f.ts)}</span><span>${nm(f.sym)}</span>${sd(f.side)}` +
-        `<span>${fmtPx(S.sym.get(f.sym), f.price)}</span><span>${fmtInt(f.qty)}</span>` +
+        `<span title="${f.n > 1 ? esc(fmtInt(f.n) + ' fills, volume-weighted') : ''}">${fmtPx(S.sym.get(f.sym), f.avg || f.price, f.n > 1)}</span><span>${fmtInt(f.qty)}</span>` +
         `<span class="st" title="${f.liq === 'maker' ? 'Maker' : 'Taker'}">${f.liq === 'maker' ? 'M' : 'T'}</span></div>`;
     }
     if (!S.fills.length) html = '<div class="mine-empty">No fills yet.</div>';

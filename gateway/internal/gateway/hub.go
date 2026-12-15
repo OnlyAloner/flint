@@ -238,6 +238,7 @@ func (g *Gateway) flushLoop(ctx context.Context) {
 func (g *Gateway) flush(now time.Time) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.flushFillsLocked()
 	d := deltaJSON{T: "delta"}
 	sec := now.Unix()
 	var diff []market.Level

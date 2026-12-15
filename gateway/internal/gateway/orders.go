@@ -3,6 +3,7 @@ package gateway
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"time"
@@ -34,6 +35,60 @@ type vorder struct {
 	status string
 	ts     int64
 	sent   time.Time
+	agg    *fillAgg // fills not yet pushed to the browser
+}
+
+// fillAgg accumulates consecutive fills of one order with the same liquidity
+// between flushes.
+type fillAgg struct {
+	id       uint64
+	liq      string
+	qty      uint64
+	notional float64 // Σ price×qty, in ticks×lots
+	n        int
+	ts       int64
+}
+
+// addFillLocked folds one engine fill into the order's pending aggregate.
+func (g *Gateway) addFillLocked(o *vorder, id uint64, price int64, qty uint64, liq string, ts int64) {
+	if o.agg != nil && o.agg.liq != liq {
+		g.flushFillLocked(o)
+	}
+	if o.agg == nil {
+		o.agg = &fillAgg{id: id, liq: liq}
+	}
+	a := o.agg
+	a.qty += qty
+	a.notional += float64(price) * float64(qty)
+	a.n++
+	a.ts = ts
+}
+
+// flushFillLocked pushes the pending aggregate as one "fill" event.
+func (g *Gateway) flushFillLocked(o *vorder) {
+	a := o.agg
+	if a == nil {
+		return
+	}
+	o.agg = nil
+	vwap := a.notional / float64(a.qty)
+	fl := fillJSON{Ref: idStr(o.ref), ID: idStr(a.id), Sym: o.sym, Side: sideStr(o.side),
+		Price: int64(math.Round(vwap)), Qty: a.qty, Liq: a.liq, TS: a.ts}
+	if a.n > 1 {
+		fl.N, fl.Avg = a.n, math.Round(vwap*100)/100
+	}
+	o.v.fills = appendRing(o.v.fills, fl, 50)
+	g.pushOrderLocked(o, "fill", &fl, "")
+}
+
+// flushFillsLocked runs from the periodic delta flush: partially filled
+// orders that are still working report what they got so far.
+func (g *Gateway) flushFillsLocked() {
+	for _, o := range g.orders {
+		if o.agg != nil {
+			g.flushFillLocked(o)
+		}
+	}
 }
 
 func (o *vorder) json() orderJSON {
@@ -174,6 +229,7 @@ func (g *Gateway) cancelLocked(o *vorder) bool {
 // finishLocked moves an order to a terminal state, tells the visitor and
 // forgets it.
 func (g *Gateway) finishLocked(o *vorder, status, reason string) {
+	g.flushFillLocked(o) // fills first, then the terminal event
 	o.status = status
 	ev := "cancelled"
 	if status == "rejected" {

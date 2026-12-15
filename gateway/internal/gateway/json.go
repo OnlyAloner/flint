@@ -76,6 +76,10 @@ type fillJSON struct {
 	Qty   uint64 `json:"qty"`
 	Liq   string `json:"liq"`
 	TS    int64  `json:"ts"`
+	// Coalesced fills: a sweep through thousands of resting orders reaches
+	// the browser as one event with the count and the volume-weighted price.
+	N   int     `json:"n,omitempty"`
+	Avg float64 `json:"avg,omitempty"`
 }
 
 type youJSON struct {

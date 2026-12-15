@@ -173,14 +173,12 @@ func (f *feed) OnFill(m wire.Fill) {
 	if m.Liquidity == wire.Taker {
 		liq = "taker"
 	}
-	fl := fillJSON{Ref: idStr(o.ref), ID: idStr(m.OrderID), Sym: m.Symbol, Side: sideStr(m.Side),
-		Price: m.Price, Qty: m.Qty, Liq: liq, TS: int64(m.TsNs / 1e6)}
-	o.v.fills = appendRing(o.v.fills, fl, 50)
+	// One taker order can sweep thousands of makers in a single input; one
+	// WebSocket message per fill would overflow the client's queue. Coalesce.
+	g.addFillLocked(o, m.OrderID, m.Price, m.Qty, liq, int64(m.TsNs/1e6))
 	if m.Leaves == 0 {
 		o.status = "filled"
-	}
-	g.pushOrderLocked(o, "fill", &fl, "")
-	if m.Leaves == 0 {
+		g.flushFillLocked(o)
 		g.removeLocked(o)
 	}
 }

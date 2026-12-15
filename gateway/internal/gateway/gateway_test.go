@@ -430,3 +430,55 @@ func must(t *testing.T, err error) {
 		t.Fatal(err)
 	}
 }
+
+// A visitor's market order sweeping thousands of resting orders used to
+// produce one WebSocket message per fill, overflow the client's queue and
+// get the visitor disconnected as a slow consumer. Fills are now coalesced.
+func TestHugeSweepIsOneFillEventAndKeepsTheSocket(t *testing.T) {
+	e := newEnv(t, func(c *Config) { c.MaxQty = 1_000_000 })
+	tr := e.trader()
+	const makers = 5000
+	for i := range makers {
+		must(t, tr.NewOrder(wire.NewOrder{ClientTag: uint64(i + 1), Price: 11900 + int64(i%50), Qty: 2, Symbol: 1, Side: wire.Buy}))
+	}
+	ws := e.dial()
+	snap := ws.next(isType("snapshot"))
+	vid := snap["you"].(map[string]any)["id"].(string)
+	time.Sleep(200 * time.Millisecond) // let the resting orders land
+
+	if code, b := e.post("/api/order", vid, `{"sym":1,"side":"S","type":"market","qty":1000000}`); code != 202 {
+		t.Fatalf("%d %v", code, b)
+	}
+	// Fills arrive in a few aggregated events (a periodic flush may split a
+	// long sweep), then the IOC remainder is cancelled.
+	var events, qty, n float64
+	var last map[string]any
+	for {
+		m := ws.next(func(m map[string]any) bool { return m["t"] == "order" && (m["ev"] == "fill" || m["ev"] == "cancelled") })
+		if m["ev"] == "cancelled" {
+			last = m
+			break
+		}
+		f := m["fill"].(map[string]any)
+		events++
+		qty += f["qty"].(float64)
+		if v, ok := f["n"].(float64); ok {
+			n += v
+		} else {
+			n++
+		}
+		if f["liq"] != "taker" {
+			t.Fatalf("fill %v", f)
+		}
+	}
+	if qty != 2*makers || n != makers || events > 50 {
+		t.Fatalf("got %v fill events covering %v fills, qty %v", events, n, qty)
+	}
+	if last["reason"] != "ioc remainder" {
+		t.Fatalf("%v", last)
+	}
+	ws.next(isType("delta")) // still connected and streaming
+	if n := e.gw.metrics.wsSlowDropped.Load(); n != 0 {
+		t.Fatalf("client dropped as slow consumer %d times", n)
+	}
+}
