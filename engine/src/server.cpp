@@ -1,0 +1,490 @@
+#include "server.hpp"
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <pthread.h>
+#include <sched.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <x86intrin.h>
+
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <stdexcept>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace flint {
+
+namespace {
+
+std::uint64_t wall_ns() noexcept {
+  timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  return std::uint64_t(ts.tv_sec) * 1'000'000'000ull + std::uint64_t(ts.tv_nsec);
+}
+
+std::uint64_t mono_ns() noexcept {
+  timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return std::uint64_t(ts.tv_sec) * 1'000'000'000ull + std::uint64_t(ts.tv_nsec);
+}
+
+// rdtsc -> ns conversion, calibrated once against CLOCK_MONOTONIC.
+double calibrate_tsc_per_ns() {
+  const std::uint64_t t0 = mono_ns(), c0 = __rdtsc();
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  const std::uint64_t t1 = mono_ns(), c1 = __rdtsc();
+  return double(c1 - c0) / double(t1 - t0);
+}
+
+void pin_thread(int cpu, const char* name) {
+  pthread_setname_np(pthread_self(), name);
+  if (cpu < 0) return;
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  CPU_SET(cpu, &set);
+  if (pthread_setaffinity_np(pthread_self(), sizeof set, &set) != 0)
+    std::fprintf(stderr, "flint: could not pin %s to cpu %d\n", name, cpu);
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Output sink used by the matching thread: stages frames into the outbound
+// ring; Server::flush_batch() publishes them after the journal write.
+
+void Server::RingSink::emit(SessionId target, const void* frame, std::size_t len) {
+  if (muted) return;
+  OutMsg* slot;
+  while ((slot = server->out_.claim()) == nullptr) {
+    // Ring full of unpublished frames: publish what we have so the I/O thread
+    // can drain it. Keeps the write-ahead rule (journal first) intact.
+    server->flush_batch();
+    _mm_pause();
+  }
+  slot->target = target;
+  slot->len = std::uint16_t(len);
+  std::memcpy(slot->data, frame, len);
+  server->out_.stage();
+}
+
+// ---------------------------------------------------------------------------
+
+Server::Server(const ServerConfig& cfg) : cfg_(cfg), sink_{this}, engine_(cfg.engine, sink_) {
+  tsc_per_ns_ = calibrate_tsc_per_ns();
+  wake_io_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  if (wake_io_fd_ < 0) throw std::runtime_error("eventfd");
+}
+
+Server::~Server() {
+  if (wake_io_fd_ >= 0) ::close(wake_io_fd_);
+}
+
+void Server::recover() {
+  if (cfg_.journal_path.empty()) return;
+  sink_.muted = true;
+  const auto t0 = mono_ns();
+  const ReplayResult r = replay_journal(cfg_.journal_path, [&](SessionId s, const std::byte* f, std::uint16_t len) {
+    engine_.apply(s, f, len, 0);
+    if (s > max_session_seen_) max_session_seen_ = s;
+  });
+  sink_.muted = false;
+  std::fprintf(stderr, "flint: replayed %llu inputs in %.1f ms (seq=%llu, resting=%llu)%s\n",
+               (unsigned long long)r.records, double(mono_ns() - t0) / 1e6, (unsigned long long)engine_.in_seq(),
+               (unsigned long long)engine_.resting(), r.truncated_tail ? ", dropped torn tail" : "");
+  if (!journal_.open(cfg_.journal_path, r.valid_bytes))
+    throw std::runtime_error("cannot open journal " + cfg_.journal_path);
+
+  // Connections from the previous run are gone: close their sessions through
+  // the regular, journaled input path so cancel-on-disconnect applies and the
+  // journal stays a complete description of history.
+  for (SessionId s : engine_.open_sessions()) {
+    wire::Header h{std::uint16_t(sizeof(wire::Header)), wire::kDisconnect, wire::kVersion, 0};
+    journal_.append(s, &h, sizeof h);
+    engine_.apply(s, reinterpret_cast<const std::byte*>(&h), sizeof h, wall_ns());
+  }
+  out_.publish();
+  journal_.flush();
+}
+
+void Server::flush_batch() {
+  if (journal_.is_open() && journal_.pending()) {
+    if (cfg_.durability == Durability::Fsync) journal_.sync(); else journal_.flush();
+  }
+  if (out_.has_staged()) {
+    out_.publish();
+    // Dekker-style handshake with the I/O thread's sleep flag.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (io_sleeping_.load(std::memory_order_relaxed)) {
+      const std::uint64_t one = 1;
+      [[maybe_unused]] auto n = ::write(wake_io_fd_, &one, sizeof one);
+    }
+  }
+}
+
+void Server::matching_loop() {
+  pin_thread(cfg_.cpu_match, "flint-match");
+  Histogram window;
+  std::uint64_t msgs_window = 0;
+  const std::uint64_t tsc_second = std::uint64_t(tsc_per_ns_ * 1e9);
+  std::uint64_t next_stats = __rdtsc() + tsc_second;
+  std::uint64_t idle_since = 0;
+
+  while (running_.load(std::memory_order_relaxed)) {
+    unsigned n = 0;
+    const InMsg* m;
+    if ((m = in_.front()) != nullptr) {
+      const std::uint64_t ts = wall_ns();  // one wall-clock read per batch
+      do {
+        if (journal_.is_open()) journal_.append(m->session, m->data, m->len);
+        const std::uint64_t c0 = __rdtsc();
+        engine_.apply(m->session, reinterpret_cast<const std::byte*>(m->data), m->len, ts);
+        const std::uint64_t c1 = __rdtsc();
+        window.record(std::uint64_t(double(c1 - c0) / tsc_per_ns_));
+        in_.pop();
+      } while (++n < cfg_.batch && (m = in_.front()) != nullptr);
+      msgs_window += n;
+      flush_batch();
+      idle_since = 0;
+    }
+
+    const std::uint64_t now = __rdtsc();
+    if (now >= next_stats) {
+      StatsSnapshot s;
+      s.msgs_last_sec = msgs_window;
+      s.p50_ns = std::uint32_t(window.quantile(0.50));
+      s.p99_ns = std::uint32_t(window.quantile(0.99));
+      s.p999_ns = std::uint32_t(window.quantile(0.999));
+      s.max_ns = std::uint32_t(window.max());
+      s.sessions = connections_.load(std::memory_order_relaxed);
+      engine_.emit_stats(s, wall_ns());
+      flush_batch();
+      if (cfg_.verbose)
+        std::fprintf(stderr, "flint: %llu msg/s p50=%uns p99=%uns p99.9=%uns max=%uns resting=%llu\n",
+                     (unsigned long long)msgs_window, s.p50_ns, s.p99_ns, s.p999_ns, s.max_ns,
+                     (unsigned long long)engine_.resting());
+      window.reset();
+      msgs_window = 0;
+      next_stats = now + tsc_second;
+    }
+
+    if (n == 0 && !cfg_.busy_poll) {
+      // Spin briefly (keeps latency low under bursty load), then park.
+      if (idle_since == 0) idle_since = now;
+      if (now - idle_since < std::uint64_t(tsc_per_ns_ * 200'000)) {
+        _mm_pause();
+        continue;
+      }
+      if (journal_.is_open() && journal_.pending()) flush_batch();
+      std::unique_lock lk(park_mu_);
+      match_sleeping_.store(true, std::memory_order_relaxed);
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      if (in_.front() == nullptr)
+        park_cv_.wait_for(lk, std::chrono::milliseconds(20));
+      match_sleeping_.store(false, std::memory_order_relaxed);
+    } else if (n == 0) {
+      _mm_pause();
+    }
+  }
+  flush_batch();
+  if (journal_.is_open()) journal_.sync();
+}
+
+// ---------------------------------------------------------------------------
+// I/O thread: epoll, framing, fan-out. Never touches engine state.
+
+namespace {
+
+struct Conn {
+  int fd = -1;
+  SessionId session = 0;
+  bool market_data = false;
+  bool stats = false;
+  bool want_write = false;
+  bool in_dirty = false;
+  bool doomed = false;  // slow consumer or write error: close on next flush
+  std::vector<std::byte> rbuf;
+  std::size_t rlen = 0;
+  std::vector<std::byte> wbuf;
+  std::size_t woff = 0;
+};
+
+constexpr std::size_t kReadBuf = 64 * 1024;
+
+}  // namespace
+
+void Server::io_loop() {
+  pin_thread(cfg_.cpu_io, "flint-io");
+
+  const int lfd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  int one = 1;
+  ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(cfg_.port);
+  if (::inet_pton(AF_INET, cfg_.bind.c_str(), &addr.sin_addr) != 1) throw std::runtime_error("bad --bind");
+  if (::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0 || ::listen(lfd, 128) != 0)
+    throw std::runtime_error(std::string("listen: ") + std::strerror(errno));
+  std::fprintf(stderr, "flint: listening on %s:%u\n", cfg_.bind.c_str(), cfg_.port);
+  listening_.store(true);
+
+  const int ep = ::epoll_create1(EPOLL_CLOEXEC);
+  epoll_event ev{};
+  ev.events = EPOLLIN;
+  ev.data.u64 = 0;  // listener
+  ::epoll_ctl(ep, EPOLL_CTL_ADD, lfd, &ev);
+  ev.data.u64 = ~0ull;  // wakeup eventfd
+  ::epoll_ctl(ep, EPOLL_CTL_ADD, wake_io_fd_, &ev);
+
+  std::unordered_map<SessionId, Conn> conns;
+  std::unordered_set<SessionId> md_subs, stats_subs;
+  std::deque<SessionId> pending_disconnects;  // waiting for inbound ring space
+  SessionId next_session = max_session_seen_ + 1;
+
+  auto close_conn = [&](SessionId s, const char* why) {
+    auto it = conns.find(s);
+    if (it == conns.end()) return;
+    if (cfg_.verbose) std::fprintf(stderr, "flint: session %u closed (%s)\n", s, why);
+    ::close(it->second.fd);
+    conns.erase(it);
+    md_subs.erase(s);
+    stats_subs.erase(s);
+    connections_.store(std::uint32_t(conns.size()), std::memory_order_relaxed);
+    pending_disconnects.push_back(s);
+  };
+
+  auto wake_matcher = [&] {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (match_sleeping_.load(std::memory_order_relaxed)) {
+      std::lock_guard lk(park_mu_);
+      park_cv_.notify_one();
+    }
+  };
+
+  auto push_input = [&](SessionId s, const void* frame, std::size_t len) -> bool {
+    InMsg* slot = in_.claim();
+    if (!slot) return false;
+    slot->session = s;
+    slot->len = std::uint16_t(len);
+    std::memcpy(slot->data, frame, len);
+    in_.commit();
+    return true;
+  };
+
+  // Parse as many complete frames as the inbound ring accepts. Returns false
+  // on a protocol error.
+  auto parse = [&](Conn& c) -> bool {
+    std::size_t off = 0;
+    bool pushed = false;
+    while (c.rlen - off >= sizeof(wire::Header)) {
+      wire::Header h;
+      std::memcpy(&h, c.rbuf.data() + off, sizeof h);
+      const std::size_t want = wire::inbound_size(h.type);
+      if (want == 0 || h.length != want || h.version != wire::kVersion) return false;
+      if (c.rlen - off < want) break;
+      if (!push_input(c.session, c.rbuf.data() + off, want)) break;  // backpressure
+      pushed = true;
+      off += want;
+    }
+    if (off) {
+      std::memmove(c.rbuf.data(), c.rbuf.data() + off, c.rlen - off);
+      c.rlen -= off;
+    }
+    if (pushed) wake_matcher();
+    return true;
+  };
+
+  std::vector<SessionId> dirty;  // conns with output queued this round
+
+  auto queue_write = [&](Conn& c, const void* p, std::size_t n) {
+    if (!c.in_dirty) {
+      c.in_dirty = true;
+      dirty.push_back(c.session);
+    }
+    if (c.doomed) return;
+    if (c.wbuf.size() - c.woff + n > cfg_.max_write_buffer) {
+      c.doomed = true;  // slow consumer: never let one client stall the rest
+      return;
+    }
+    const auto* b = static_cast<const std::byte*>(p);
+    c.wbuf.insert(c.wbuf.end(), b, b + n);
+  };
+
+  std::vector<epoll_event> events(256);
+  std::uint64_t last_activity = mono_ns();
+
+  while (running_.load(std::memory_order_relaxed)) {
+    // 1. Decide whether we may block. Busy-poll right after activity.
+    int timeout = 0;
+    if (!cfg_.busy_poll && mono_ns() - last_activity > 200'000) {
+      io_sleeping_.store(true, std::memory_order_relaxed);
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      if (out_.front() == nullptr && pending_disconnects.empty()) timeout = 50;
+    }
+    const int n = ::epoll_wait(ep, events.data(), int(events.size()), timeout);
+    io_sleeping_.store(false, std::memory_order_relaxed);
+    bool active = n > 0;
+
+    for (int i = 0; i < n; ++i) {
+      const std::uint64_t key = events[std::size_t(i)].data.u64;
+      if (key == ~0ull) {
+        std::uint64_t v;
+        [[maybe_unused]] auto r = ::read(wake_io_fd_, &v, sizeof v);
+        continue;
+      }
+      if (key == 0) {
+        for (;;) {
+          const int fd = ::accept4(lfd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+          if (fd < 0) break;
+          ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+          const SessionId s = next_session++;
+          Conn& c = conns[s];
+          c.fd = fd;
+          c.session = s;
+          c.rbuf.resize(kReadBuf);
+          epoll_event cev{};
+          cev.events = EPOLLIN | EPOLLRDHUP;
+          cev.data.u64 = s;
+          ::epoll_ctl(ep, EPOLL_CTL_ADD, fd, &cev);
+          connections_.store(std::uint32_t(conns.size()), std::memory_order_relaxed);
+          if (cfg_.verbose) std::fprintf(stderr, "flint: session %u connected\n", s);
+        }
+        continue;
+      }
+      const SessionId s = SessionId(key);
+      auto it = conns.find(s);
+      if (it == conns.end()) continue;
+      Conn& c = it->second;
+      const std::uint32_t evs = events[std::size_t(i)].events;
+      if ((evs & EPOLLOUT) && !c.in_dirty) {
+        c.in_dirty = true;
+        dirty.push_back(s);
+      }
+      if (evs & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR)) {
+        bool closed = false;
+        while (c.rlen < c.rbuf.size()) {
+          const ssize_t r = ::recv(c.fd, c.rbuf.data() + c.rlen, c.rbuf.size() - c.rlen, 0);
+          if (r > 0) {
+            c.rlen += std::size_t(r);
+            continue;
+          }
+          if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) closed = true;
+          break;
+        }
+        if (!parse(c)) {
+          close_conn(s, "protocol error");
+          continue;
+        }
+        if (closed) close_conn(s, "peer closed");
+      }
+    }
+
+    // 2. Retry frames left in read buffers by backpressure, and disconnects.
+    std::vector<SessionId> bad;
+    for (auto& [s, c] : conns)
+      if (c.rlen >= sizeof(wire::Header) && !parse(c)) bad.push_back(s);
+    for (SessionId s : bad) close_conn(s, "protocol error");
+    while (!pending_disconnects.empty()) {
+      wire::Header h{std::uint16_t(sizeof(wire::Header)), wire::kDisconnect, wire::kVersion, 0};
+      if (!push_input(pending_disconnects.front(), &h, sizeof h)) break;
+      pending_disconnects.pop_front();
+      wake_matcher();
+    }
+
+    // 3. Drain engine output and route it.
+    for (unsigned k = 0; k < 65536; ++k) {
+      const OutMsg* m = out_.front();
+      if (!m) break;
+      active = true;
+      if (m->target == kTargetMarketData || m->target == kTargetStats) {
+        auto& subs = m->target == kTargetMarketData ? md_subs : stats_subs;
+        for (SessionId s : subs) queue_write(conns[s], m->data, m->len);
+      } else if (auto it = conns.find(m->target); it != conns.end()) {
+        Conn& c = it->second;
+        if (m->data[2] == std::byte{wire::kHelloAck}) {
+          // Subscriptions start exactly here in the output stream: the
+          // snapshot that follows and every later delta are consistent.
+          const auto ack = wire::read<wire::HelloAck>(m->data);
+          if (ack.flags & wire::kFlagMarketData) md_subs.insert(c.session);
+          if (ack.flags & wire::kFlagStats) stats_subs.insert(c.session);
+        }
+        queue_write(c, m->data, m->len);
+      }
+      out_.pop();
+    }
+
+    // 4. Flush socket writes.
+    for (SessionId s : dirty) {
+      auto it = conns.find(s);
+      if (it == conns.end()) continue;
+      Conn& c = it->second;
+      c.in_dirty = false;
+      if (c.doomed) {
+        close_conn(s, "slow consumer");
+        continue;
+      }
+      while (c.woff < c.wbuf.size()) {
+        const ssize_t w = ::send(c.fd, c.wbuf.data() + c.woff, c.wbuf.size() - c.woff, MSG_NOSIGNAL);
+        if (w > 0) {
+          c.woff += std::size_t(w);
+          continue;
+        }
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+        if (w < 0 && errno == EINTR) continue;
+        c.doomed = true;  // hard error
+        break;
+      }
+      if (c.doomed) {
+        close_conn(s, "write error");
+        continue;
+      }
+      if (c.woff == c.wbuf.size()) {
+        c.wbuf.clear();
+        c.woff = 0;
+      } else if (c.woff > (1u << 20)) {
+        c.wbuf.erase(c.wbuf.begin(), c.wbuf.begin() + std::ptrdiff_t(c.woff));
+        c.woff = 0;
+      }
+      const bool need_out = c.woff < c.wbuf.size();
+      if (need_out != c.want_write) {
+        c.want_write = need_out;
+        epoll_event cev{};
+        cev.events = EPOLLIN | EPOLLRDHUP | (need_out ? EPOLLOUT : 0u);
+        cev.data.u64 = s;
+        ::epoll_ctl(ep, EPOLL_CTL_MOD, c.fd, &cev);
+      }
+    }
+    dirty.clear();
+    if (active) last_activity = mono_ns();
+  }
+
+  for (auto& [s, c] : conns) ::close(c.fd);
+  ::close(ep);
+  ::close(lfd);
+}
+
+void Server::run() {
+  recover();
+  std::thread match([this] { matching_loop(); });
+  std::thread io([this] {
+    try {
+      io_loop();
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "flint: io thread: %s\n", e.what());
+      running_.store(false);
+    }
+  });
+  io.join();
+  match.join();
+}
+
+}  // namespace flint
