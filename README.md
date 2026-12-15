@@ -4,9 +4,11 @@ A low-latency exchange core: a **C++20 matching engine** with a write-ahead
 input journal, a **Go gateway** that streams its binary market data to the
 browser, synthetic market makers and takers, and a live trading terminal.
 
-**Live demo: [flint.onlyalonery.uz](https://flint.onlyalonery.uz)** — synthetic market makers and takers
-trade three instruments at ~800 k messages per second; you can place orders
-too (simulated, no real money).
+**Live demo: [flint.onlyalonery.uz](https://flint.onlyalonery.uz)** — an agent-based market
+(market makers with inventory risk, an uninformed crowd with clustered order
+flow, informed traders around a hidden value with news jumps) trades three
+instruments at ~770 k messages per second; you can place orders too
+(simulated, no real money). How the agents work: [`docs/DESIGN.md` §7](docs/DESIGN.md).
 
 ![Flint terminal](docs/img/ui-desktop.png)
 
@@ -71,8 +73,9 @@ flow around a drifting mid — 57 % new orders (8 % marketable), 35 % cancels
 | best price after the top level empties, next level 250 k ticks away | 1.7 ns |
 | SPSC ring push + pop | 2.4 ns |
 
-**Live demo**: six bot processes (30 market makers, 20 quote levels each,
-10 % aggressive flow) push **~770 k–900 k msg/s** through the engine over TCP;
+**Live demo**: one bot process (60 market makers with 20 quote levels each,
+8 crowd sessions, 6 informed traders) pushes **~770 k msg/s** through the
+engine over TCP;
 matching p50 ~165 ns, p99 ~0.7–0.9 µs per input, with background snapshots
 every ~20 s. At low rates the per-input numbers are higher (hundreds of ns at
 p50): without `--busy-poll` the threads park between messages and every input

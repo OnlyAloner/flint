@@ -1,7 +1,7 @@
-// Command flint-bots drives the live demo with synthetic order flow: market
-// makers around a random-walk fair value and IOC/market takers, each bot on
-// its own engine session. Round-trip latency percentiles are logged every
-// --report interval.
+// Command flint-bots drives the live demo with an agent-based market: market
+// makers, an uninformed crowd and informed traders around a hidden
+// fundamental value (see package bots), each agent on its own engine
+// session. Round-trip latency percentiles are logged every --report interval.
 package main
 
 import (
@@ -20,9 +20,10 @@ func main() {
 	var (
 		engine   = flag.String("engine", cli.Env("FLINT_ENGINE_ADDR", "127.0.0.1:9130"), "engine address (env FLINT_ENGINE_ADDR)")
 		rate     = flag.Float64("rate", 1500, "total messages per second across all bots")
-		share    = flag.Float64("taker-share", 0.25, "fraction of the rate sent by takers (aggressive IOC/market)")
+		share    = flag.Float64("taker-share", 0.25, "fraction of the rate given to the crowd and informed traders (the rest is market-maker quoting)")
 		makers   = flag.Int("makers", 3, "market makers per symbol")
-		takers   = flag.Int("takers", 3, "takers")
+		takers   = flag.Int("takers", 3, "uninformed crowd sessions (each trades every symbol)")
+		informed = flag.Int("informed", 2, "informed traders per symbol (they see the hidden value)")
 		levels   = flag.Int("levels", 10, "quote levels per side per maker")
 		maxPrice = flag.Int64("max-price", 262144, "engine max price (ticks)")
 		report   = flag.Duration("report", 10*time.Second, "latency report interval")
@@ -41,16 +42,17 @@ func main() {
 			{ID: 2, Mid: 4550},  // INIT  45.50
 			{ID: 3, Mid: 98000}, // ZETA 980.00
 		},
-		MaxPrice:        *maxPrice,
-		Rate:            *rate,
-		TakerShare:      *share,
-		MakersPerSymbol: *makers,
-		Takers:          *takers,
-		Levels:          *levels,
-		ReportEvery:     *report,
-		Seed:            *seed,
-		Logger:          log,
+		MaxPrice:          *maxPrice,
+		Rate:              *rate,
+		TakerShare:        *share,
+		MakersPerSymbol:   *makers,
+		Takers:            *takers,
+		InformedPerSymbol: *informed,
+		Levels:            *levels,
+		ReportEvery:       *report,
+		Seed:              *seed,
+		Logger:            log,
 	}
-	log.Info("flint-bots starting", "engine", *engine, "rate", *rate, "makers", *makers*len(cfg.Symbols), "takers", *takers)
+	log.Info("flint-bots starting", "engine", *engine, "rate", *rate, "makers", *makers*len(cfg.Symbols), "crowd", *takers, "informed", *informed*len(cfg.Symbols))
 	_ = bots.Run(ctx, cfg, nil)
 }

@@ -152,7 +152,42 @@ consistent with the live stream by construction, no sequence-number stitching.
   (10 M items, also under ThreadSanitizer); whole suite under ASan + UBSan.
 - Go side: codec golden tests and fuzzing, gateway and histogram tests.
 
-## 7. Numbers
+## 7. The synthetic market (gateway/internal/bots)
+
+The demo traffic is a small agent-based market rather than a random number
+generator, so the book and the tape show the stylized facts of real markets.
+
+- **Hidden value.** Each symbol has a latent fundamental value: a log random
+  walk with GARCH(1,1) volatility (calm and busy regimes lasting tens of
+  seconds), Student-t shocks and a ~0.4 % news jump every few minutes. Tests
+  check volatility clustering (autocorrelated |returns|, uncorrelated returns)
+  and fat tails (excess kurtosis).
+- **Informed traders** see the value (with noise) and send marketable limits
+  when the market is off by more than their threshold, never paying past the
+  value. They are the only link between value and price: after news the
+  price walks to the new level over seconds as they sweep stale quotes.
+- **Market makers** do not see the value. Each quotes a 20-level ladder
+  around the microprice, skews it against inventory (long → lower quotes,
+  smaller bids, IOC unwind at the limit), leans with recent trade flow and
+  widens with realized volatility and after fills (adverse selection).
+  Parameters differ per maker. Spare message budget goes into size updates
+  that keep queue priority — most exchange messages are exactly that.
+- **The crowd** (uninformed): Hawkes self-exciting arrivals modulated by a
+  slow activity regime and by volatility; Pareto order sizes; aggressive
+  orders are marketable limits a few ticks through, rarely market orders;
+  passive orders are placed at a power-law distance from the touch (μ ≈ 0.6,
+  Bouchaud et al.), which gives the hump-shaped depth profile, and cancelled
+  after a random lifetime; some participants chase the last second, some fade
+  it.
+- **One shared market-data session** rebuilds L2 and publishes a view every
+  2 ms. Realized volatility is measured on the mid sampled every 0.5 s: at
+  tick frequency the bid-ask bounce of a wide spread looks like volatility,
+  makers widen, the bounce grows — a feedback loop the first version had.
+
+All agents run in one process (one hidden value per symbol); 60 makers,
+8 crowd sessions and 6 informed traders produce ~770 k msg/s on ~8 cores.
+
+## 8. Numbers
 
 See the README for the current table and the exact commands. Measured on an
 Intel Xeon E5-2696 v4 (Broadwell, 2016, 2.2 GHz) — a modern desktop core is

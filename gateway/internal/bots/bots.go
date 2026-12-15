@@ -1,8 +1,17 @@
-// Package bots generates synthetic but plausible order flow for the live
-// demo. Every bot is its own engine session with CANCEL_ON_DISCONNECT:
-// market makers quote several levels around a per-symbol fair value that
-// follows a random walk with jumps, and takers hit them with IOC/market
-// bursts. Each bot measures request → Ack/Modified/Reject round trips.
+// Package bots is a small agent-based market for the live demo. Every agent
+// is its own engine session with CANCEL_ON_DISCONNECT:
+//
+//   - a latent fundamental value per symbol (value.go) with clustered
+//     volatility, fat tails and news jumps — seen only by informed traders;
+//   - market makers (maker.go) quoting a ladder around the observed
+//     microprice, skewed by inventory, widened by volatility and toxicity;
+//   - an uninformed crowd (noise.go) with self-exciting arrivals,
+//     heavy-tailed sizes and power-law placement of passive orders;
+//   - informed traders (informed.go) who trade mispricing and so pull the
+//     market to the value.
+//
+// Market data comes from one shared feed session (view.go). Every agent
+// measures request → Ack/Modified/Reject round trips.
 package bots
 
 import (
@@ -25,17 +34,18 @@ type Symbol struct {
 
 // Config configures a bot swarm.
 type Config struct {
-	Addr            string
-	Symbols         []Symbol
-	MaxPrice        int64
-	Rate            float64 // total messages per second across all bots
-	TakerShare      float64 // fraction of Rate given to takers (default 0.25)
-	MakersPerSymbol int
-	Takers          int
-	Levels          int           // quote levels per side per maker
-	ReportEvery     time.Duration // latency log period
-	Seed            uint64
-	Logger          *slog.Logger
+	Addr              string
+	Symbols           []Symbol
+	MaxPrice          int64
+	Rate              float64 // total messages per second across all bots
+	TakerShare        float64 // fraction of Rate given to takers (default 0.25)
+	MakersPerSymbol   int
+	Takers            int // uninformed "crowd" sessions (each trades every symbol)
+	InformedPerSymbol int
+	Levels            int           // quote levels per side per maker
+	ReportEvery       time.Duration // latency log period
+	Seed              uint64
+	Logger            *slog.Logger
 }
 
 // Report is one latency/throughput sample, as logged every ReportEvery.
@@ -90,12 +100,14 @@ func Run(ctx context.Context, cfg Config, onReport func(Report)) error {
 		takerRate = cfg.Rate
 	}
 
-	fairs := make([]*Fair, len(cfg.Symbols))
+	values := make([]*Value, len(cfg.Symbols))
 	ids := make([]uint32, len(cfg.Symbols))
+	mids := make([]int64, len(cfg.Symbols))
 	for i, s := range cfg.Symbols {
-		fairs[i] = NewFair(s.Mid, cfg.MaxPrice)
-		ids[i] = s.ID
+		values[i] = NewValue(s.Mid, cfg.MaxPrice, DefaultValueParams)
+		ids[i], mids[i] = s.ID, s.Mid
 	}
+	feed := NewFeed(cfg.Addr, ids, cfg.Logger)
 
 	var wg sync.WaitGroup
 	var all []*base
@@ -104,18 +116,33 @@ func Run(ctx context.Context, cfg Config, onReport func(Report)) error {
 		wg.Go(func() { b.run(ctx) })
 		wg.Go(func() { loop(ctx) })
 	}
-	wg.Go(func() { walk(ctx, fairs, cfg.Seed, 50*time.Millisecond) })
+	wg.Go(func() { feed.Run(ctx) })
+	wg.Go(func() { evolve(ctx, values, DefaultValueParams, cfg.Seed) })
 	for i, s := range cfg.Symbols {
 		for k := range cfg.MakersPerSymbol {
 			b := newBase(fmt.Sprintf("mm-%d-%d", s.ID, k), cfg.Addr, cfg.Logger)
-			m := newMaker(b, s.ID, fairs[i], cfg.Levels, makerRate/float64(nMakers), cfg.Seed+uint64(100*i+k))
+			m := newMaker(b, s.ID, feed, s.Mid, cfg.Levels, makerRate/float64(nMakers), cfg.Seed+uint64(100*i+k))
 			start(b, m.loop)
 		}
 	}
+	// The aggressive budget: most of it is the uninformed crowd, a slice is
+	// informed flow (it needs little: it only trades when the price is off).
+	noiseRate, infRate := takerRate*0.85, takerRate*0.15
+	if cfg.InformedPerSymbol == 0 {
+		noiseRate = takerRate
+	}
 	for k := range cfg.Takers {
-		b := newBase(fmt.Sprintf("taker-%d", k), cfg.Addr, cfg.Logger)
-		t := newTaker(b, ids, fairs, takerRate/float64(cfg.Takers), cfg.Seed+uint64(1000+k))
-		start(b, t.loop)
+		b := newBase(fmt.Sprintf("crowd-%d", k), cfg.Addr, cfg.Logger)
+		n := newNoiseTrader(b, feed, ids, mids, noiseRate/float64(cfg.Takers), cfg.Seed+uint64(1000+k))
+		start(b, n.loop)
+	}
+	for i, s := range cfg.Symbols {
+		for k := range cfg.InformedPerSymbol {
+			b := newBase(fmt.Sprintf("informed-%d-%d", s.ID, k), cfg.Addr, cfg.Logger)
+			n := newInformed(b, s.ID, feed, values[i], infRate/float64(cfg.InformedPerSymbol*len(cfg.Symbols)),
+				cfg.Seed+uint64(2000+10*i+k))
+			start(b, n.loop)
+		}
 	}
 
 	wg.Go(func() {

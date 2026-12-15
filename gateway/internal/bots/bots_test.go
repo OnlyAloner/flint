@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"math"
 	"math/rand/v2"
 	"net"
 	"sync"
@@ -11,7 +12,6 @@ import (
 	"time"
 
 	"github.com/OnlyAloner/flint/gateway/internal/enginesim"
-	"github.com/OnlyAloner/flint/gateway/internal/wire"
 )
 
 func TestSwarmTradesAtTargetRate(t *testing.T) {
@@ -28,16 +28,17 @@ func TestSwarmTradesAtTargetRate(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2200*time.Millisecond)
 	defer cancel()
 	err = Run(ctx, Config{
-		Addr:            ln.Addr().String(),
-		Symbols:         []Symbol{{1, 12000}, {2, 4550}, {3, 98000}},
-		MaxPrice:        262144,
-		Rate:            800,
-		MakersPerSymbol: 2,
-		Takers:          2,
-		Levels:          5,
-		ReportEvery:     time.Second,
-		Seed:            42,
-		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Addr:              ln.Addr().String(),
+		Symbols:           []Symbol{{1, 12000}, {2, 4550}, {3, 98000}},
+		MaxPrice:          262144,
+		Rate:              800,
+		MakersPerSymbol:   2,
+		Takers:            2,
+		InformedPerSymbol: 1,
+		Levels:            5,
+		ReportEvery:       time.Second,
+		Seed:              42,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}, func(r Report) {
 		mu.Lock()
 		reports = append(reports, r)
@@ -67,25 +68,98 @@ func TestSwarmTradesAtTargetRate(t *testing.T) {
 	}
 }
 
-func TestFairStaysInBand(t *testing.T) {
-	f := NewFair(12000, 262144)
+func TestValueStaysInBandAndClustersVolatility(t *testing.T) {
+	v := NewValue(12000, 262144, DefaultValueParams)
 	r := rand.New(rand.NewPCG(1, 1))
-	for range 200_000 {
-		f.step(r, 0.002, 0.01) // far more volatile than the demo
-		if v := f.Get(); v < 6000 || v > 18000 {
-			t.Fatalf("fair escaped band: %d", v)
+	var rets []float64
+	prev := 12000.0
+	for range 500_000 { // ~14 hours of 100 ms steps
+		v.step(r, DefaultValueParams)
+		x := float64(v.Get())
+		if x < 12000*0.59 || x > 12000*1.41 {
+			t.Fatalf("value escaped band: %v", x)
 		}
+		rets = append(rets, math.Log(x/prev))
+		prev = x
+	}
+	// Volatility clustering: |r_t| and |r_t+1| are positively correlated,
+	// while the returns themselves are not.
+	if c := autocorr(rets, true); c < 0.05 {
+		t.Errorf("abs-return autocorrelation %.3f, want clustering", c)
+	}
+	if c := autocorr(rets, false); math.Abs(c) > 0.05 {
+		t.Errorf("return autocorrelation %.3f, want ~0", c)
+	}
+	// Fat tails: excess kurtosis well above a normal's 0.
+	if k := kurtosis(rets); k < 3 {
+		t.Errorf("excess kurtosis %.2f, want fat tails", k)
 	}
 }
 
-func TestMakerTargetsNeverCross(t *testing.T) {
-	m := newMaker(&base{}, 1, NewFair(4550, 262144), 6, 100, 7)
-	for _, fair := range []int64{2, 50, 4550, 98000} {
-		for lvl := range 6 {
-			bid, ask := m.target(wire.Buy, lvl, fair), m.target(wire.Sell, lvl, fair)
-			if bid >= fair || ask <= fair || bid < 1 && fair > 1 {
-				t.Fatalf("fair %d lvl %d: bid %d ask %d", fair, lvl, bid, ask)
+func autocorr(x []float64, abs bool) float64 {
+	y := make([]float64, len(x))
+	var mean float64
+	for i, v := range x {
+		if abs {
+			v = math.Abs(v)
+		}
+		y[i] = v
+		mean += v
+	}
+	mean /= float64(len(y))
+	var num, den float64
+	for i := range y {
+		d := y[i] - mean
+		den += d * d
+		if i > 0 {
+			num += d * (y[i-1] - mean)
+		}
+	}
+	return num / den
+}
+
+func kurtosis(x []float64) float64 {
+	var m, m2, m4 float64
+	for _, v := range x {
+		m += v
+	}
+	m /= float64(len(x))
+	for _, v := range x {
+		d := (v - m) * (v - m)
+		m2 += d
+		m4 += d * d
+	}
+	n := float64(len(x))
+	m2, m4 = m2/n, m4/n
+	return m4/(m2*m2) - 3
+}
+
+func TestMakerPlanNeverCrossesAndSkewsWithInventory(t *testing.T) {
+	feed := NewFeed("unused:0", []uint32{1}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	m := newMaker(&base{}, 1, feed, 4550, 8, 100, 7)
+	bids, asks := make([]quote, 8), make([]quote, 8)
+	for _, v := range []View{
+		{Ready: true, Bid: 4549, Ask: 4551, BidQty: 100, AskQty: 100, VolBps: 3},
+		{Ready: true, Bid: 4549, Ask: 4551, BidQty: 5, AskQty: 900, VolBps: 40, Flow: 1},
+		{Ready: true, Bid: 2, Ask: 3, BidQty: 1, AskQty: 1},
+		{}, // cold start: quotes around the configured mid
+	} {
+		m.plan(&v, bids, asks)
+		for i := range 8 {
+			if bids[i].price >= asks[0].price || (v.Ask > 0 && bids[i].price >= v.Ask) || (v.Bid > 0 && asks[i].price <= v.Bid) {
+				t.Fatalf("view %+v lvl %d: bid %d ask %d", v, i, bids[i].price, asks[i].price)
+			}
+			if i > 0 && ((bids[i].qty > 0 && bids[i].price >= bids[i-1].price) || asks[i].price <= asks[i-1].price) {
+				t.Fatalf("ladder not monotonic at %d: %v %v", i, bids, asks)
 			}
 		}
+	}
+	calm := View{Ready: true, Bid: 4549, Ask: 4551, BidQty: 100, AskQty: 100, VolBps: 2}
+	m.plan(&calm, bids, asks)
+	flatBid, flatAsk := bids[0].price, asks[0].price
+	m.inv = m.p.maxInv // long to the limit: lower quotes, stop buying
+	m.plan(&calm, bids, asks)
+	if bids[0].price > flatBid || asks[0].price > flatAsk || bids[0].qty != 0 {
+		t.Fatalf("long inventory: bid %v (was %d) ask %v (was %d)", bids[0], flatBid, asks[0], flatAsk)
 	}
 }
