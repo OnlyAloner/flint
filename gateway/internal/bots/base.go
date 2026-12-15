@@ -38,13 +38,21 @@ type event struct {
 
 const sentRing = 1 << 16 // in-flight send timestamps, indexed by tag
 
-// base is the part shared by every bot: its own engine session with
-// CANCEL_ON_DISCONNECT, tag allocation and round-trip measurement.
+// base is the part shared by every bot: tag allocation, an inbox and
+// round-trip measurement. Its engine session is shared with the other agents
+// of the same worker (see mux); tags carry the agent's index in the top bits
+// so events find their way back.
 type base struct {
 	name   string
 	sess   *client.Session
-	events chan event
+	prefix uint64 // agent index << tagShift
 	tag    uint64
+
+	// Inbox: the session's read goroutine appends, the agent's worker drains
+	// once per tick. No channel, so an event never wakes a goroutine.
+	inMu  sync.Mutex
+	inbox []event
+	spare []event
 
 	// sentAt[tag%sentRing] holds the send time (ns) of an outstanding
 	// request; the reader claims it with Swap(0) on Ack/Modified/Reject.
@@ -57,18 +65,108 @@ type base struct {
 	rejectsBy            [8]atomic.Uint64 // by wire.RejectReason (0 = other)
 }
 
-func newBase(name, addr string, log *slog.Logger) *base {
-	b := &base{name: name, events: make(chan event, 4096), lat: hist.New()}
-	b.sess = client.NewSession(client.Config{Addr: addr, Flags: wire.FlagCancelOnDisconnect,
-		Logger: log.With("bot", name)}, (*botHandler)(b))
-	return b
+func newBase(name string) *base { return &base{name: name, lat: hist.New()} }
+
+const tagShift = 40 // 2^40 tags per agent, 2^24 agents per connection
+
+// mux is one engine session shared by the agents a worker drives. Everything
+// they queue during a tick leaves in one write(2), and the engine answers on
+// one socket: at ~1 M msg/s a connection per agent spent more CPU in the
+// loopback TCP stack than the agents spent trading.
+type mux struct {
+	sess   *client.Session
+	bases  []*base
+	agents []agent
 }
 
-func (b *base) run(ctx context.Context) { _ = b.sess.Run(ctx) }
+func newMux(name, addr string, log *slog.Logger) *mux {
+	m := &mux{}
+	m.sess = client.NewSession(client.Config{Addr: addr, Flags: wire.FlagCancelOnDisconnect,
+		ManualFlush: true, ReadCoalesce: AgentTick / 2, Logger: log.With("bot", name)}, (*muxHandler)(m))
+	return m
+}
+
+func (m *mux) add(b *base, a agent) {
+	b.sess = m.sess
+	b.prefix = uint64(len(m.bases)+1) << tagShift
+	m.bases = append(m.bases, b)
+	m.agents = append(m.agents, a)
+}
+
+func (m *mux) run(ctx context.Context) { _ = m.sess.Run(ctx) }
+
+// route finds the agent a tag belongs to.
+func (m *mux) route(tag uint64) *botHandler {
+	i := int(tag>>tagShift) - 1
+	if i < 0 || i >= len(m.bases) {
+		return nil
+	}
+	return (*botHandler)(m.bases[i])
+}
+
+type muxHandler mux
+
+func (h *muxHandler) OnConnect(c *client.Conn) {
+	for _, b := range h.bases {
+		(*botHandler)(b).OnConnect(c)
+	}
+}
+func (h *muxHandler) OnDisconnect(err error) {
+	for _, b := range h.bases {
+		(*botHandler)(b).OnDisconnect(err)
+	}
+}
+func (h *muxHandler) OnHelloAck(wire.HelloAck) {}
+func (h *muxHandler) OnAck(m wire.Ack) {
+	if b := (*mux)(h).route(m.ClientTag); b != nil {
+		b.OnAck(m)
+	}
+}
+func (h *muxHandler) OnReject(m wire.Reject) {
+	if b := (*mux)(h).route(m.ClientTag); b != nil {
+		b.OnReject(m)
+	}
+}
+func (h *muxHandler) OnFill(m wire.Fill) {
+	if b := (*mux)(h).route(m.ClientTag); b != nil {
+		b.OnFill(m)
+	}
+}
+func (h *muxHandler) OnCancelled(m wire.Cancelled) {
+	if b := (*mux)(h).route(m.ClientTag); b != nil {
+		b.OnCancelled(m)
+	}
+}
+func (h *muxHandler) OnModified(m wire.Modified) {
+	if b := (*mux)(h).route(m.ClientTag); b != nil {
+		b.OnModified(m)
+	}
+}
+func (h *muxHandler) OnTrade(wire.Trade)             {}
+func (h *muxHandler) OnBookLevel(wire.BookLevel)     {}
+func (h *muxHandler) OnSnapshotEnd(wire.SnapshotEnd) {}
+func (h *muxHandler) OnStats(wire.Stats)             {}
+
+func (b *base) push(ev event) {
+	b.inMu.Lock()
+	b.inbox = append(b.inbox, ev)
+	b.inMu.Unlock()
+}
+
+// drain returns the events received since the last call. The slice is valid
+// until the next drain (two buffers swap, so steady state allocates nothing).
+func (b *base) drain() []event {
+	b.inMu.Lock()
+	evs := b.inbox
+	b.inbox = b.spare[:0]
+	b.inMu.Unlock()
+	b.spare = evs
+	return evs
+}
 
 func (b *base) nextTag() uint64 {
 	b.tag++
-	return b.tag
+	return b.prefix | b.tag
 }
 
 func (b *base) stamp(tag uint64) { b.sentAt[tag%sentRing].Store(time.Now().UnixNano()) }
@@ -121,34 +219,34 @@ type botHandler base
 
 func (h *botHandler) b() *base { return (*base)(h) }
 
-func (h *botHandler) OnConnect(*client.Conn)   { h.events <- event{kind: evConnect} }
-func (h *botHandler) OnDisconnect(error)       { h.events <- event{kind: evDisconnect} }
+func (h *botHandler) OnConnect(*client.Conn)   { h.b().push(event{kind: evConnect}) }
+func (h *botHandler) OnDisconnect(error)       { h.b().push(event{kind: evDisconnect}) }
 func (h *botHandler) OnHelloAck(wire.HelloAck) {}
 
 func (h *botHandler) OnAck(m wire.Ack) {
 	h.b().observe(m.ClientTag)
-	h.events <- event{kind: evAck, tag: m.ClientTag, id: m.OrderID}
+	h.b().push(event{kind: evAck, tag: m.ClientTag, id: m.OrderID})
 }
 
 func (h *botHandler) OnReject(m wire.Reject) {
 	h.b().observe(m.ClientTag)
 	h.rejects.Add(1)
 	h.rejectsBy[min(uint32(m.Reason), 7)%8].Add(1)
-	h.events <- event{kind: evReject, tag: m.ClientTag, reason: uint32(m.Reason)}
+	h.b().push(event{kind: evReject, tag: m.ClientTag, reason: uint32(m.Reason)})
 }
 
 func (h *botHandler) OnFill(m wire.Fill) {
 	h.fills.Add(1)
-	h.events <- event{kind: evFill, tag: m.ClientTag, id: m.OrderID, price: m.Price, qty: m.Qty, leaves: m.Leaves}
+	h.b().push(event{kind: evFill, tag: m.ClientTag, id: m.OrderID, price: m.Price, qty: m.Qty, leaves: m.Leaves})
 }
 
 func (h *botHandler) OnCancelled(m wire.Cancelled) {
-	h.events <- event{kind: evCancelled, tag: m.ClientTag, id: m.OrderID}
+	h.b().push(event{kind: evCancelled, tag: m.ClientTag, id: m.OrderID})
 }
 
 func (h *botHandler) OnModified(m wire.Modified) {
 	h.b().observe(m.ClientTag)
-	h.events <- event{kind: evModified, tag: m.ClientTag, id: m.OrderID, price: m.Price, qty: m.Qty}
+	h.b().push(event{kind: evModified, tag: m.ClientTag, id: m.OrderID, price: m.Price, qty: m.Qty})
 }
 
 func (h *botHandler) OnTrade(wire.Trade)             {}

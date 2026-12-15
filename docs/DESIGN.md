@@ -185,7 +185,27 @@ generator, so the book and the tape show the stylized facts of real markets.
   makers widen, the bounce grows — a feedback loop the first version had.
 
 All agents run in one process (one hidden value per symbol); 60 makers,
-8 crowd sessions and 6 informed traders produce ~770 k msg/s on ~8 cores.
+8 crowd traders and 6 informed traders produce ~770 k msg/s.
+
+**Making the bots cheap.** The first version gave every agent its own TCP
+session, a reader goroutine, a flusher goroutine that woke up for every
+frame, and an event channel that woke the agent for every engine message:
+~8 cores for 770 k msg/s, and the profile was all `write(2)`, `futex` and
+the Go scheduler, not trading logic. Now:
+
+- agents are stepped by a few workers on a common 2 ms tick (one timer per
+  worker, not per agent);
+- engine events land in a per-agent inbox under a mutex — no goroutine is
+  woken; the agent drains it at its next step;
+- the agents of a worker share one engine session; the agent index lives in
+  the top bits of every client tag, so acks, fills and cancels are routed
+  back; everything queued during a tick leaves in one `write(2)`;
+- reads are coalesced: an agent acts every 2 ms anyway, so the reader waits
+  1 ms when its buffer runs dry and then takes many frames per `read(2)`.
+
+Same flow, **~2.5 cores instead of ~8**, and the engine itself drops from
+2.3 to 1.2 cores (18 sessions instead of 76, far fewer, larger packets).
+Round trips grow to ~1 ms, which is what a tick-driven trader would see.
 
 ## 8. Numbers
 

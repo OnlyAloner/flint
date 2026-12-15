@@ -1,7 +1,6 @@
 package bots
 
 import (
-	"context"
 	"math"
 	"math/rand/v2"
 	"time"
@@ -17,14 +16,16 @@ import (
 // price walks to its new level over a few seconds rather than teleporting.
 type informed struct {
 	*base
-	sym      uint32
-	feed     *Feed
-	value    *Value
-	rng      *rand.Rand
-	cr       credits
-	thBps    float64 // minimum mispricing worth trading
-	clip     float64 // typical order size
-	inFlight uint64  // tag of the working IOC, 0 if none
+	sym       uint32
+	feed      *Feed
+	value     *Value
+	rng       *rand.Rand
+	cr        credits
+	thBps     float64 // minimum mispricing worth trading
+	clip      float64 // typical order size
+	inFlight  uint64  // tag of the working IOC, 0 if none
+	connected bool
+	next      time.Time
 }
 
 func newInformed(b *base, sym uint32, feed *Feed, value *Value, rate float64, seed uint64) *informed {
@@ -36,35 +37,31 @@ func newInformed(b *base, sym uint32, feed *Feed, value *Value, rate float64, se
 	}
 }
 
-func (t *informed) loop(ctx context.Context) {
-	tick := time.NewTicker(10 * time.Millisecond)
-	defer tick.Stop()
-	connected := false
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case ev := <-t.events:
-			switch ev.kind {
-			case evConnect:
-				connected = true
-			case evDisconnect:
-				connected, t.inFlight = false, 0
-			case evFill:
-				if ev.tag == t.inFlight && ev.leaves == 0 {
-					t.inFlight = 0
-				}
-			case evCancelled, evReject:
-				if ev.tag == t.inFlight {
-					t.inFlight = 0
-				}
+// step drains events every worker tick and considers trading every 10 ms.
+func (t *informed) step(now time.Time) {
+	for _, ev := range t.drain() {
+		switch ev.kind {
+		case evConnect:
+			t.connected = true
+		case evDisconnect:
+			t.connected, t.inFlight = false, 0
+		case evFill:
+			if ev.tag == t.inFlight && ev.leaves == 0 {
+				t.inFlight = 0
 			}
-		case now := <-tick.C:
-			t.cr.refill(now)
-			if connected && t.inFlight == 0 {
-				t.act()
+		case evCancelled, evReject:
+			if ev.tag == t.inFlight {
+				t.inFlight = 0
 			}
 		}
+	}
+	if now.Before(t.next) {
+		return
+	}
+	t.next = now.Add(10 * time.Millisecond)
+	t.cr.refill(now)
+	if t.connected && t.inFlight == 0 {
+		t.act()
 	}
 }
 

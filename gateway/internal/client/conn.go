@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/OnlyAloner/flint/gateway/internal/wire"
@@ -66,11 +67,20 @@ type Conn struct {
 
 	mu      sync.Mutex
 	pending []byte // frames waiting for the flusher
+	spare   []byte // Flush's second buffer
 	err     error  // first write error; sticky
 	wake    chan struct{}
 	done    chan struct{}
 	once    sync.Once
+	manual  atomic.Bool // sends only queue; the owner calls Flush
+	// coalesce: when the read buffer runs dry, wait this long before the
+	// next read(2) so it returns many frames at once. For consumers that
+	// act in ticks anyway; 0 = read as soon as data arrives.
+	coalesce atomic.Int64
 }
+
+// SetReadCoalesce sets the read coalescing delay (see Conn.coalesce).
+func (c *Conn) SetReadCoalesce(d time.Duration) { c.coalesce.Store(int64(d)) }
 
 // Dial connects to the engine and performs the Hello handshake. Events that
 // arrive after HelloAck (e.g. the book snapshot) are left for Serve.
@@ -145,6 +155,9 @@ func (c *Conn) Serve(h Handler) error {
 
 func (c *Conn) serve(h Handler) error {
 	for {
+		if d := c.coalesce.Load(); d > 0 && c.rd.Buffered() < 8 {
+			time.Sleep(time.Duration(d))
+		}
 		f, err := c.rd.Next()
 		if err != nil {
 			return err
@@ -265,10 +278,45 @@ func (c *Conn) admit() error {
 }
 
 func (c *Conn) kick() {
+	if c.manual.Load() {
+		return
+	}
 	select {
 	case c.wake <- struct{}{}:
 	default:
 	}
+}
+
+// SetManualFlush switches the connection to caller-driven writes: sends
+// only queue frames and nothing reaches the socket until Flush. An agent that
+// acts in ticks then pays one write(2) per tick instead of waking the flusher
+// goroutine for every frame.
+func (c *Conn) SetManualFlush(on bool) { c.manual.Store(on) }
+
+// Flush writes every queued frame now, on the caller's goroutine.
+func (c *Conn) Flush() error {
+	c.mu.Lock()
+	if c.err != nil || len(c.pending) == 0 {
+		err := c.err
+		c.mu.Unlock()
+		return err
+	}
+	out := c.pending
+	c.pending = c.spare[:0]
+	c.mu.Unlock()
+	_ = c.nc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	_, err := c.nc.Write(out)
+	c.mu.Lock()
+	c.spare = out
+	if err != nil && c.err == nil {
+		c.err = fmt.Errorf("client: write: %w", err)
+	}
+	err = c.err
+	c.mu.Unlock()
+	if err != nil {
+		c.nc.Close() // unblocks Serve
+	}
+	return err
 }
 
 // flushLoop swaps the pending buffer out under the lock and writes it

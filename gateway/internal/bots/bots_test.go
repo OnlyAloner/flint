@@ -163,3 +163,12 @@ func TestMakerPlanNeverCrossesAndSkewsWithInventory(t *testing.T) {
 		t.Fatalf("long inventory: bid %v (was %d) ask %v (was %d)", bids[0], flatBid, asks[0], flatAsk)
 	}
 }
+
+func TestPoissonTerminatesOnBadInput(t *testing.T) {
+	r := rand.New(rand.NewPCG(1, 2))
+	for _, m := range []float64{math.NaN(), math.Inf(1), -1, 0, 1e-9, 3, 29.9, 31, 1e6} {
+		if k := poisson(r, m); k < 0 {
+			t.Fatalf("poisson(%v) = %d", m, k)
+		}
+	}
+}

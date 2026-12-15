@@ -1,7 +1,6 @@
 package bots
 
 import (
-	"context"
 	"math"
 	"math/rand/v2"
 	"time"
@@ -67,6 +66,9 @@ type maker struct {
 	rng    *rand.Rand
 	cr     credits
 
+	connected bool
+	bids      []quote // plan buffers, reused every tick
+	asks      []quote
 	ref       float64 // last usable reference price (cold start: the symbol's mid)
 	inv       int64   // position in lots, + long
 	tox       float64 // extra half-spread in bp after recent fills, decays
@@ -99,6 +101,7 @@ func newMaker(b *base, sym uint32, feed *Feed, mid int64, levels int, rate float
 	for s := range m.slots {
 		m.slots[s] = make([]slot, levels)
 	}
+	m.bids, m.asks = make([]quote, levels), make([]quote, levels)
 	return m
 }
 
@@ -164,38 +167,29 @@ func (m *maker) jitter(q uint64) uint64 {
 	return uint64(math.Max(1, math.Round(x)))
 }
 
-func (m *maker) loop(ctx context.Context) {
-	t := time.NewTicker(2 * time.Millisecond)
-	defer t.Stop()
-	connected := false
-	bids := make([]quote, m.levels)
-	asks := make([]quote, m.levels)
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case ev := <-m.events:
-			switch ev.kind {
-			case evConnect:
-				connected = true
-			case evDisconnect:
-				connected = false
-				m.reset() // the engine cancelled everything on disconnect
-			default:
-				m.apply(ev)
-			}
-		case now := <-t.C:
-			m.cr.refill(now)
-			m.tox *= 0.99 // half-life ~0.14 s
-			if !connected {
-				continue
-			}
-			v := m.feed.View(m.sym)
-			m.plan(v, bids, asks)
-			m.unwind(now, v)
-			m.requote(bids, asks)
+// step runs once per worker tick (2 ms): fold in engine events, re-plan,
+// send. Everything queued here leaves in one write when the worker flushes.
+func (m *maker) step(now time.Time) {
+	for _, ev := range m.drain() {
+		switch ev.kind {
+		case evConnect:
+			m.connected = true
+		case evDisconnect:
+			m.connected = false
+			m.reset() // the engine cancelled everything on disconnect
+		default:
+			m.apply(ev)
 		}
 	}
+	m.cr.refill(now)
+	m.tox *= 0.99 // half-life ~0.14 s
+	if !m.connected {
+		return
+	}
+	v := m.feed.View(m.sym)
+	m.plan(v, m.bids, m.asks)
+	m.unwind(now, v)
+	m.requote(m.bids, m.asks)
 }
 
 func (m *maker) reset() {

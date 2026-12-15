@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -44,6 +45,7 @@ type Config struct {
 	InformedPerSymbol int
 	Levels            int           // quote levels per side per maker
 	ReportEvery       time.Duration // latency log period
+	Workers           int           // goroutines that drive the agents (default: GOMAXPROCS/2)
 	Seed              uint64
 	Logger            *slog.Logger
 }
@@ -111,18 +113,25 @@ func Run(ctx context.Context, cfg Config, onReport func(Report)) error {
 
 	var wg sync.WaitGroup
 	var all []*base
-	start := func(b *base, loop func(context.Context)) {
+	nw := cfg.Workers
+	if nw <= 0 {
+		nw = max(1, min(16, runtime.GOMAXPROCS(0)/2))
+	}
+	muxes := make([]*mux, nw)
+	for i := range muxes {
+		muxes[i] = newMux(fmt.Sprintf("worker-%d", i), cfg.Addr, cfg.Logger)
+	}
+	start := func(b *base, a agent) {
+		muxes[len(all)%nw].add(b, a)
 		all = append(all, b)
-		wg.Go(func() { b.run(ctx) })
-		wg.Go(func() { loop(ctx) })
 	}
 	wg.Go(func() { feed.Run(ctx) })
 	wg.Go(func() { evolve(ctx, values, DefaultValueParams, cfg.Seed) })
 	for i, s := range cfg.Symbols {
 		for k := range cfg.MakersPerSymbol {
-			b := newBase(fmt.Sprintf("mm-%d-%d", s.ID, k), cfg.Addr, cfg.Logger)
+			b := newBase(fmt.Sprintf("mm-%d-%d", s.ID, k))
 			m := newMaker(b, s.ID, feed, s.Mid, cfg.Levels, makerRate/float64(nMakers), cfg.Seed+uint64(100*i+k))
-			start(b, m.loop)
+			start(b, m)
 		}
 	}
 	// The aggressive budget: most of it is the uninformed crowd, a slice is
@@ -132,18 +141,20 @@ func Run(ctx context.Context, cfg Config, onReport func(Report)) error {
 		noiseRate = takerRate
 	}
 	for k := range cfg.Takers {
-		b := newBase(fmt.Sprintf("crowd-%d", k), cfg.Addr, cfg.Logger)
+		b := newBase(fmt.Sprintf("crowd-%d", k))
 		n := newNoiseTrader(b, feed, ids, mids, noiseRate/float64(cfg.Takers), cfg.Seed+uint64(1000+k))
-		start(b, n.loop)
+		start(b, n)
 	}
 	for i, s := range cfg.Symbols {
 		for k := range cfg.InformedPerSymbol {
-			b := newBase(fmt.Sprintf("informed-%d-%d", s.ID, k), cfg.Addr, cfg.Logger)
+			b := newBase(fmt.Sprintf("informed-%d-%d", s.ID, k))
 			n := newInformed(b, s.ID, feed, values[i], infRate/float64(cfg.InformedPerSymbol*len(cfg.Symbols)),
 				cfg.Seed+uint64(2000+10*i+k))
-			start(b, n.loop)
+			start(b, n)
 		}
 	}
+
+	runWorkers(ctx, &wg, muxes)
 
 	wg.Go(func() {
 		tick := time.NewTicker(cfg.ReportEvery)
@@ -181,4 +192,37 @@ func Run(ctx context.Context, cfg Config, onReport func(Report)) error {
 	})
 	wg.Wait()
 	return ctx.Err()
+}
+
+// agent is anything the workers drive: it reads its inbox, decides and
+// queues orders in step; the worker flushes the shared connection after.
+type agent interface {
+	step(now time.Time)
+}
+
+// AgentTick is how often every agent is stepped.
+const AgentTick = 2 * time.Millisecond
+
+// runWorkers drives each mux's agents from one goroutine with one ticker,
+// instead of a goroutine, a channel and a timer per agent: at ~1 M msg/s the
+// scheduler handoffs, not the trading logic, were most of the CPU.
+func runWorkers(ctx context.Context, wg *sync.WaitGroup, muxes []*mux) {
+	for _, m := range muxes {
+		wg.Go(func() { m.run(ctx) })
+		wg.Go(func() {
+			t := time.NewTicker(AgentTick)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case now := <-t.C:
+					for _, a := range m.agents {
+						a.step(now)
+					}
+					_ = m.sess.Flush() // one write for the whole worker
+				}
+			}
+		})
+	}
 }

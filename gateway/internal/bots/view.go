@@ -135,6 +135,9 @@ func (sf *symFeed) publish(sample bool) {
 		old := sf.hist[sf.histN%len(sf.hist)] // ~1 s ago
 		v.Ret1s = math.Log(sf.prevMid / old)
 	}
+	if math.IsNaN(sf.varPerSec) || math.IsInf(sf.varPerSec, 0) {
+		sf.varPerSec = 0 // never let one bad sample poison every agent
+	}
 	v.VolBps = math.Sqrt(sf.varPerSec) * 1e4
 	sf.view.Store(&v)
 }

@@ -7,6 +7,8 @@ package main
 import (
 	"context"
 	"flag"
+	"net/http"
+	_ "net/http/pprof"
 	"os"
 	"os/signal"
 	"syscall"
@@ -29,8 +31,13 @@ func main() {
 		report   = flag.Duration("report", 10*time.Second, "latency report interval")
 		seed     = flag.Uint64("seed", uint64(time.Now().UnixNano()), "random seed")
 		logLevel = flag.String("log-level", "info", "debug | info | warn | error")
+		workers  = flag.Int("workers", 0, "goroutines driving the agents (0 = GOMAXPROCS/2)")
+		pprofAt  = flag.String("pprof", "", "serve net/http/pprof on this address (e.g. 127.0.0.1:6060)")
 	)
 	flag.Parse()
+	if *pprofAt != "" {
+		go func() { _ = http.ListenAndServe(*pprofAt, nil) }()
+	}
 	log := cli.Logger(*logLevel)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -48,6 +55,7 @@ func main() {
 		MakersPerSymbol:   *makers,
 		Takers:            *takers,
 		InformedPerSymbol: *informed,
+		Workers:           *workers,
 		Levels:            *levels,
 		ReportEvery:       *report,
 		Seed:              *seed,

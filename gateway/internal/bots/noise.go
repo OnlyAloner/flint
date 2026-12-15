@@ -2,7 +2,6 @@ package bots
 
 import (
 	"container/heap"
-	"context"
 	"math"
 	"math/rand/v2"
 	"time"
@@ -35,11 +34,13 @@ type noiseTrader struct {
 	cr    credits
 	trend float64 // > 0 trend follower, < 0 contrarian
 
-	mu      float64   // baseline arrivals per second, per symbol
-	excite  []float64 // Hawkes excitation per symbol (arrivals per second)
-	actX    float64   // log activity, Ornstein–Uhlenbeck
-	resting map[uint64]*restOrder
-	expiry  expiryHeap
+	connected bool
+	last      time.Time
+	mu        float64   // baseline arrivals per second, per symbol
+	excite    []float64 // Hawkes excitation per symbol (arrivals per second)
+	actX      float64   // log activity, Ornstein–Uhlenbeck
+	resting   map[uint64]*restOrder
+	expiry    expiryHeap
 }
 
 type restOrder struct {
@@ -68,55 +69,52 @@ func newNoiseTrader(b *base, feed *Feed, syms []uint32, mids []int64, rate float
 	return n
 }
 
-func (n *noiseTrader) loop(ctx context.Context) {
-	t := time.NewTicker(noiseTick)
-	defer t.Stop()
-	connected := false
-	dt := noiseTick.Seconds()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case ev := <-n.events:
-			switch ev.kind {
-			case evConnect:
-				connected = true
-			case evDisconnect:
-				connected = false
-				clear(n.resting)
-				n.expiry = n.expiry[:0]
-			default:
-				n.apply(ev)
-			}
-		case now := <-t.C:
-			n.cr.refill(now)
-			// Activity regime: mean-reverting in log space, half-life ~1 min.
-			n.actX += -0.012*n.actX*dt + 0.11*math.Sqrt(dt)*n.rng.NormFloat64()
-			if !connected {
-				continue
-			}
-			n.cancelExpired(now)
-			for i, sym := range n.syms {
-				v := n.feed.View(sym)
-				volBoost := math.Min(math.Max(math.Pow(math.Max(v.VolBps, 0.1)/3, 0.7), 0.5), 4)
-				lambda := n.mu*math.Exp(n.actX)*volBoost + n.excite[i]
-				k := poisson(n.rng, lambda*dt)
-				for range k {
-					if !n.cr.take() {
-						break
-					}
-					n.arrive(i, sym, v)
-					n.excite[i] += hawkesAlpha
-				}
-				n.excite[i] *= math.Exp(-hawkesBeta * dt)
-			}
+// step runs every worker tick; arrivals are drawn for the time elapsed since
+// the previous step.
+func (n *noiseTrader) step(now time.Time) {
+	for _, ev := range n.drain() {
+		switch ev.kind {
+		case evConnect:
+			n.connected = true
+		case evDisconnect:
+			n.connected = false
+			clear(n.resting)
+			n.expiry = n.expiry[:0]
+		default:
+			n.apply(ev)
 		}
+	}
+	dt := noiseTick.Seconds()
+	if !n.last.IsZero() {
+		dt = min(now.Sub(n.last).Seconds(), 0.1)
+	}
+	n.last = now
+	n.cr.refill(now)
+	// Activity regime: mean-reverting in log space, half-life ~1 min.
+	n.actX += -0.012*n.actX*dt + 0.11*math.Sqrt(dt)*n.rng.NormFloat64()
+	if !n.connected {
+		return
+	}
+	n.cancelExpired(now)
+	for i, sym := range n.syms {
+		v := n.feed.View(sym)
+		volBoost := math.Min(math.Max(math.Pow(math.Max(v.VolBps, 0.1)/3, 0.7), 0.5), 4)
+		lambda := n.mu*math.Exp(n.actX)*volBoost + n.excite[i]
+		k := poisson(n.rng, lambda*dt)
+		for range k {
+			if !n.cr.take() {
+				break
+			}
+			n.arrive(i, sym, v, now)
+			n.excite[i] += hawkesAlpha
+		}
+		n.excite[i] *= math.Exp(-hawkesBeta * dt)
 	}
 }
 
 // poisson draws a Poisson variate (Knuth; fine for the small means here).
 func poisson(r *rand.Rand, mean float64) int {
-	if mean <= 0 {
+	if !(mean > 0) { // also catches NaN, which would never end the loop below
 		return 0
 	}
 	if mean > 30 {
@@ -138,7 +136,7 @@ func pareto(r *rand.Rand, xm, a, limit float64) uint64 {
 	return uint64(math.Max(1, math.Round(math.Min(x, limit))))
 }
 
-func (n *noiseTrader) arrive(i int, sym uint32, v *View) {
+func (n *noiseTrader) arrive(i int, sym uint32, v *View, now time.Time) {
 	ref, ok := v.Micro()
 	if !ok || !v.Ready {
 		ref = float64(n.mids[i])
@@ -212,7 +210,7 @@ func (n *noiseTrader) arrive(i int, sym uint32, v *View) {
 	if n.newOrder(o) {
 		n.resting[tag] = &restOrder{sym: sym}
 		life := time.Duration((2 + 0.05*d) * -math.Log(1-n.rng.Float64()) * float64(time.Second))
-		heap.Push(&n.expiry, expiry{at: time.Now().Add(life), tag: tag})
+		heap.Push(&n.expiry, expiry{at: now.Add(life), tag: tag})
 	}
 }
 

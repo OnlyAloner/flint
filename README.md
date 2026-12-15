@@ -74,8 +74,8 @@ flow around a drifting mid — 57 % new orders (8 % marketable), 35 % cancels
 | SPSC ring push + pop | 2.4 ns |
 
 **Live demo**: one bot process (60 market makers with 20 quote levels each,
-8 crowd sessions, 6 informed traders) pushes **~770 k msg/s** through the
-engine over TCP;
+8 crowd traders, 6 informed traders; ~2.5 cores) pushes **~770 k msg/s**
+through the engine over TCP;
 matching p50 ~165 ns, p99 ~0.7–0.9 µs per input, with background snapshots
 every ~20 s. At low rates the per-input numbers are higher (hundreds of ns at
 p50): without `--busy-poll` the threads park between messages and every input

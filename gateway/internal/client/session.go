@@ -13,12 +13,14 @@ import (
 
 // Config configures a reconnecting Session.
 type Config struct {
-	Addr        string
-	Flags       uint32        // Hello flags (wire.Flag*)
-	DialTimeout time.Duration // per attempt; default 3s
-	MinBackoff  time.Duration // default 100ms
-	MaxBackoff  time.Duration // default 5s
-	Logger      *slog.Logger  // default slog.Default()
+	Addr         string
+	Flags        uint32        // Hello flags (wire.Flag*)
+	DialTimeout  time.Duration // per attempt; default 3s
+	MinBackoff   time.Duration // default 100ms
+	MaxBackoff   time.Duration // default 5s
+	Logger       *slog.Logger  // default slog.Default()
+	ManualFlush  bool          // see Conn.SetManualFlush; call Session.Flush
+	ReadCoalesce time.Duration // see Conn.SetReadCoalesce
 }
 
 // Lifecycle is optionally implemented by a Handler that wants to know when
@@ -95,6 +97,8 @@ func (s *Session) serve(ctx context.Context, c *Conn) error {
 	stop := context.AfterFunc(ctx, func() { c.Close() })
 	defer stop()
 
+	c.SetManualFlush(s.cfg.ManualFlush)
+	c.SetReadCoalesce(s.cfg.ReadCoalesce)
 	lc, _ := s.h.(Lifecycle)
 	ack := c.HelloAck()
 	s.cfg.Logger.Info("engine session up", "addr", s.cfg.Addr, "session", ack.SessionID,
@@ -137,6 +141,14 @@ func (s *Session) NewOrder(m wire.NewOrder) error {
 func (s *Session) Cancel(m wire.Cancel) error {
 	if c := s.conn.Load(); c != nil {
 		return translate(c.Cancel(m))
+	}
+	return ErrNotConnected
+}
+
+// Flush writes queued frames of the live connection (ManualFlush mode).
+func (s *Session) Flush() error {
+	if c := s.conn.Load(); c != nil {
+		return c.Flush()
 	}
 	return ErrNotConnected
 }
