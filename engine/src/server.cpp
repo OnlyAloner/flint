@@ -288,8 +288,15 @@ void Server::io_loop() {
     while (c.rlen - off >= sizeof(wire::Header)) {
       wire::Header h;
       std::memcpy(&h, c.rbuf.data() + off, sizeof h);
+      if (h.length < sizeof(wire::Header) || h.length > wire::kMaxFrame || h.version != wire::kVersion) return false;
       const std::size_t want = wire::inbound_size(h.type);
-      if (want == 0 || h.length != want || h.version != wire::kVersion) return false;
+      if (want == 0) {
+        // Unknown type with a sane length: skip it (forward compatibility).
+        if (c.rlen - off < h.length) break;
+        off += h.length;
+        continue;
+      }
+      if (h.length != want) return false;
       if (c.rlen - off < want) break;
       if (!push_input(c.session, c.rbuf.data() + off, want)) break;  // backpressure
       pushed = true;
