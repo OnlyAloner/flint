@@ -12,6 +12,7 @@
 #include <unistd.h>
 #include <x86intrin.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -93,16 +94,44 @@ void Server::recover() {
   if (cfg_.journal_path.empty()) return;
   sink_.muted = true;
   const auto t0 = mono_ns();
+  const std::string snap_path = cfg_.journal_path + ".snap";
+
+  // 1. Latest snapshot, if any.
+  std::vector<std::byte> snap;
+  if (read_snapshot(snap_path, snap)) {
+    ByteReader r(snap.data(), snap.size());
+    if (!engine_.load(r)) throw std::runtime_error("snapshot " + snap_path + " does not match the configuration");
+    std::fprintf(stderr, "flint: loaded snapshot at seq=%llu (%zu bytes)\n", (unsigned long long)engine_.in_seq(),
+                 snap.size());
+  }
+  const std::uint64_t snap_seq = engine_.in_seq();
+
+  // 2. Journal records after it. A segment starts with a base record; a crash
+  //    between writing a snapshot and truncating the journal leaves records
+  //    the snapshot already covers, which are skipped by sequence number.
+  std::uint64_t seq = 0, skipped = 0;
+  bool gap = false;
   const ReplayResult r = replay_journal(cfg_.journal_path, [&](SessionId s, const std::byte* f, std::uint16_t len) {
+    if (std::uint8_t(f[2]) == kJournalBase && len == 16) {
+      std::memcpy(&seq, f + 8, 8);
+      return;
+    }
+    if (++seq <= snap_seq) {
+      ++skipped;
+      return;
+    }
+    if (seq != engine_.in_seq() + 1) gap = true;
     engine_.apply(s, f, len, 0);
-    if (s > max_session_seen_) max_session_seen_ = s;
   });
+  if (gap) throw std::runtime_error("journal does not continue the snapshot (missing inputs)");
   sink_.muted = false;
-  std::fprintf(stderr, "flint: replayed %llu inputs in %.1f ms (seq=%llu, resting=%llu)%s\n",
-               (unsigned long long)r.records, double(mono_ns() - t0) / 1e6, (unsigned long long)engine_.in_seq(),
+  std::fprintf(stderr, "flint: replayed %llu inputs (%llu already in snapshot) in %.1f ms, seq=%llu resting=%llu%s\n",
+               (unsigned long long)(r.records - skipped), (unsigned long long)skipped,
+               double(mono_ns() - t0) / 1e6, (unsigned long long)engine_.in_seq(),
                (unsigned long long)engine_.resting(), r.truncated_tail ? ", dropped torn tail" : "");
   if (!journal_.open(cfg_.journal_path, r.valid_bytes))
     throw std::runtime_error("cannot open journal " + cfg_.journal_path);
+  if (r.valid_bytes == 0) journal_.append_base(engine_.in_seq());
 
   // Connections from the previous run are gone: close their sessions through
   // the regular, journaled input path so cancel-on-disconnect applies and the
@@ -113,7 +142,27 @@ void Server::recover() {
     engine_.apply(s, reinterpret_cast<const std::byte*>(&h), sizeof h, wall_ns());
   }
   out_.publish();
-  journal_.flush();
+  journal_.sync();
+}
+
+// Called on the matching thread between batches, so the engine is quiescent.
+// Synchronous: matching pauses for the serialization (a few ms for a full
+// pool). A production system would snapshot on a replica, or fork() and let
+// copy-on-write keep the parent running.
+void Server::take_snapshot() {
+  const auto t0 = mono_ns();
+  journal_.sync();
+  ByteWriter w;
+  engine_.save(w);
+  if (!write_snapshot(cfg_.journal_path + ".snap", w.buffer())) {
+    std::fprintf(stderr, "flint: snapshot failed (%s), keeping the journal\n", std::strerror(errno));
+    snapshot_backoff_ = journal_.bytes_written() + cfg_.snapshot_bytes;
+    return;
+  }
+  journal_.reset(engine_.in_seq());
+  snapshot_backoff_ = 0;
+  std::fprintf(stderr, "flint: snapshot at seq=%llu, %zu bytes, %.1f ms; journal rotated\n",
+               (unsigned long long)engine_.in_seq(), w.buffer().size(), double(mono_ns() - t0) / 1e6);
 }
 
 void Server::flush_batch() {
@@ -155,6 +204,8 @@ void Server::matching_loop() {
       msgs_window += n;
       flush_batch();
       idle_since = 0;
+      if (journal_.is_open() && journal_.bytes_written() > std::max(cfg_.snapshot_bytes, snapshot_backoff_))
+        take_snapshot();
     }
 
     const std::uint64_t now = __rdtsc();
@@ -248,7 +299,7 @@ void Server::io_loop() {
   std::unordered_map<SessionId, Conn> conns;
   std::unordered_set<SessionId> md_subs, stats_subs;
   std::deque<SessionId> pending_disconnects;  // waiting for inbound ring space
-  SessionId next_session = max_session_seen_ + 1;
+  SessionId next_session = first_session_;
 
   auto close_conn = [&](SessionId s, const char* why) {
     auto it = conns.find(s);
@@ -481,6 +532,7 @@ void Server::io_loop() {
 
 void Server::run() {
   recover();
+  first_session_ = engine_.max_session() + 1;  // before the matching thread owns the engine
   std::thread match([this] { matching_loop(); });
   std::thread io([this] {
     try {

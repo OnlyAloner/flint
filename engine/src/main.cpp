@@ -24,6 +24,7 @@ void on_signal(int) {
                "  --orders-per-book N    order pool size per book (524288)\n"
                "  --journal FILE         input journal; replayed on start\n"
                "  --durability MODE      none | write | fsync   (write)\n"
+               "  --snapshot-mb N        snapshot + rotate the journal past N MiB (256)\n"
                "  --busy-poll            never sleep (lowest latency, burns 2 cores)\n"
                "  --cpu-match N          pin matching thread to cpu N\n"
                "  --cpu-io N             pin I/O thread to cpu N\n"
@@ -47,6 +48,7 @@ int main(int argc, char** argv) {
     else if (a == "--max-price") cfg.engine.max_price_ticks = std::uint32_t(std::atoi(next()));
     else if (a == "--orders-per-book") cfg.engine.orders_per_book = std::uint32_t(std::atoi(next()));
     else if (a == "--journal") cfg.journal_path = next();
+    else if (a == "--snapshot-mb") cfg.snapshot_bytes = std::strtoull(next(), nullptr, 10) << 20;
     else if (a == "--durability") {
       const std::string m = next();
       if (m == "none") cfg.durability = flint::Durability::None;

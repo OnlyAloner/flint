@@ -38,6 +38,10 @@ class JournalWriter {
   bool is_open() const noexcept { return fd_ >= 0; }
 
   void append(SessionId session, const void* frame, std::uint16_t len);
+  // Start a new segment: truncate the file and write a base record saying
+  // that the next record is input number base_seq + 1.
+  void reset(std::uint64_t base_seq);
+  void append_base(std::uint64_t base_seq);
   void flush();  // write(2) the buffer
   void sync();   // flush + fdatasync
   bool pending() const noexcept { return used_ != 0; }
@@ -49,6 +53,15 @@ class JournalWriter {
   std::size_t used_ = 0;
   std::uint64_t written_ = 0;
 };
+
+// Journal-internal record type (never on the wire): segment base sequence.
+inline constexpr std::uint8_t kJournalBase = 0x7E;
+
+// Snapshots: written to `path.tmp`, fsynced, renamed over `path` (atomic on
+// POSIX). Layout: "FLNTSNP1" | u64 payload length | payload | u32 crc32c.
+bool write_snapshot(const std::string& path, const std::vector<std::byte>& payload);
+// Returns false if the snapshot is missing or fails its checks.
+bool read_snapshot(const std::string& path, std::vector<std::byte>& payload);
 
 struct ReplayResult {
   std::uint64_t records = 0;

@@ -21,6 +21,7 @@ struct ServerConfig {
   std::string bind = "127.0.0.1";
   std::uint16_t port = 9130;
   std::string journal_path;          // empty = no journal
+  std::uint64_t snapshot_bytes = 256ull << 20;  // rotate the journal past this size
   Durability durability = Durability::Write;
   bool busy_poll = false;
   int cpu_match = -1;
@@ -71,6 +72,7 @@ class Server {
   void matching_loop();
   void io_loop();
   void flush_batch();
+  void take_snapshot();
 
   ServerConfig cfg_;
   RingSink sink_;
@@ -79,7 +81,8 @@ class Server {
   SpscRing<InMsg, 1u << 16> in_;
   SpscRing<OutMsg, 1u << 18> out_;
   double tsc_per_ns_ = 1.0;
-  SessionId max_session_seen_ = 0;
+  std::uint64_t snapshot_backoff_ = 0;
+  SessionId first_session_ = 1;
 
   std::atomic<bool> running_{true};
   std::atomic<bool> listening_{false};

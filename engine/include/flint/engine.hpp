@@ -50,6 +50,7 @@ class Engine {
   // Apply one validated-size input frame. Returns its sequence number.
   std::uint64_t apply(SessionId session, const std::byte* frame, std::size_t len, std::uint64_t ts_ns) {
     ++in_seq_;
+    if (session > max_session_) max_session_ = session;
     ts_ns_ = ts_ns;
     ++msgs_total_;
     const auto type = std::uint8_t(frame[2]);
@@ -89,6 +90,42 @@ class Engine {
     return n;
   }
   const Book& book(SymbolId s) const { return *books_.at(s - 1); }
+
+  // Highest session id ever seen; new connections must get larger ids so a
+  // reconnecting client can never inherit somebody else's resting orders.
+  SessionId max_session() const noexcept { return max_session_; }
+
+  // ---- snapshot -----------------------------------------------------------
+  void save(ByteWriter& w) const {
+    w.put<std::uint32_t>(cfg_.symbols);
+    w.put<std::uint32_t>(cfg_.max_price_ticks);
+    w.put<std::uint32_t>(cfg_.orders_per_book);
+    w.put<std::uint32_t>(max_session_);
+    w.put<std::uint64_t>(in_seq_);
+    w.put<std::uint64_t>(msgs_total_);
+    w.put<std::uint64_t>(trades_total_);
+    std::vector<SessionFlags> sess;
+    for (const auto& [id, flags] : sessions_) sess.push_back({id, flags});
+    std::sort(sess.begin(), sess.end(), [](auto& x, auto& y) { return x.session < y.session; });
+    w.put_array(sess.data(), sess.size());
+    for (const auto& b : books_) b->save(w);
+  }
+
+  // Load into a freshly constructed engine with the same configuration.
+  bool load(ByteReader& r) {
+    std::uint32_t syms, maxp, cap;
+    if (!r.get(syms) || !r.get(maxp) || !r.get(cap)) return false;
+    if (syms != cfg_.symbols || maxp != cfg_.max_price_ticks || cap != cfg_.orders_per_book) return false;
+    std::vector<SessionFlags> sess;
+    if (!r.get(max_session_) || !r.get(in_seq_) || !r.get(msgs_total_) || !r.get(trades_total_) ||
+        !r.get_array(sess, 1u << 24))
+      return false;
+    sessions_.clear();
+    for (const auto& sf : sess) sessions_[sf.session] = sf.flags;
+    for (auto& b : books_)
+      if (!b->load(r)) return false;
+    return r.done();
+  }
 
   // Sessions that sent Hello and have not disconnected, ascending.
   std::vector<SessionId> open_sessions() const {
@@ -254,11 +291,17 @@ class Engine {
     sink_.emit(target, &m, sizeof m);
   }
 
+  struct SessionFlags {
+    SessionId session;
+    std::uint32_t flags;
+  };
+
   EngineConfig cfg_;
   Sink& sink_;
   std::vector<std::unique_ptr<Book>> books_;
   std::unordered_map<SessionId, std::uint32_t> sessions_;  // Hello flags
   SymbolId cur_symbol_ = 0;
+  SessionId max_session_ = 0;
   std::uint64_t in_seq_ = 0;
   std::uint64_t ts_ns_ = 0;
   std::uint64_t msgs_total_ = 0;

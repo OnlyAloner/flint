@@ -1,9 +1,11 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 
+#include <array>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -111,7 +113,9 @@ TEST(Journal, ReplayRebuildsIdenticalBook) {
       m.qty = 1 + rng() % 20;
       m.tif = std::uint8_t(rng() % 4 == 0 ? 1 : 0);
       w.append(1, &m, sizeof m);
-      live.apply(1, reinterpret_cast<const std::byte*>(&m), sizeof m, 0);
+      std::array<std::byte, wire::kMaxFrame> frame{};  // like a receive buffer
+      std::memcpy(frame.data(), &m, sizeof m);
+      live.apply(1, frame.data(), sizeof m, 0);
     }
   }
   Engine<NullSink> rebuilt(EngineConfig{1, 1000, 4096}, sink);
@@ -130,4 +134,84 @@ TEST(Journal, ReplayRebuildsIdenticalBook) {
   EXPECT_FALSE(a.empty());
   EXPECT_EQ(a, b);  // same orders, same ids, same queue positions
   std::filesystem::remove(path);
+}
+
+// Snapshot mid-stream, keep going, then rebuild from snapshot + tail and
+// compare everything with an engine that never stopped.
+TEST(Snapshot, SnapshotPlusTailEqualsLive) {
+  const EngineConfig cfg{2, 1000, 2048};
+  NullSink sink;
+  Engine<NullSink> live(cfg, sink);
+  std::mt19937_64 rng(11);
+  auto step = [&](Engine<NullSink>& e, std::vector<std::vector<std::byte>>* log) {
+    std::vector<std::byte> f;
+    if (rng() % 4 == 0) {
+      auto m = wire::make<wire::Cancel>(wire::kCancel);
+      m.symbol = 1 + std::uint32_t(rng() % 2);
+      m.order_id = (1ull << 32) | (rng() % 512);
+      f.resize(sizeof m);
+      std::memcpy(f.data(), &m, sizeof m);
+    } else {
+      auto m = wire::make<wire::NewOrder>(wire::kNewOrder);
+      m.symbol = 1 + std::uint32_t(rng() % 2);
+      m.side = std::uint8_t(rng() & 1);
+      m.price = Price(480 + rng() % 40);
+      m.qty = 1 + rng() % 9;
+      m.client_tag = rng();
+      f.resize(sizeof m);
+      std::memcpy(f.data(), &m, sizeof m);
+    }
+    const SessionId s = SessionId(1 + rng() % 5);
+    e.apply(s, f.data(), f.size(), 0);
+    if (log) log->push_back(f), log->back().insert(log->back().begin(), reinterpret_cast<const std::byte*>(&s),
+                                                    reinterpret_cast<const std::byte*>(&s) + 4);
+  };
+  for (int i = 0; i < 20'000; ++i) step(live, nullptr);
+  ByteWriter w;
+  live.save(w);
+  std::vector<std::vector<std::byte>> tail;
+  for (int i = 0; i < 20'000; ++i) step(live, &tail);
+
+  Engine<NullSink> restored(cfg, sink);
+  ByteReader r(w.buffer().data(), w.buffer().size());
+  ASSERT_TRUE(restored.load(r));
+  for (auto& rec : tail) {
+    SessionId s;
+    std::memcpy(&s, rec.data(), 4);
+    restored.apply(s, rec.data() + 4, rec.size() - 4, 0);
+  }
+  // Same state, and the snapshot of both is byte-identical (ids, free list, queues).
+  ByteWriter a, b;
+  live.save(a);
+  restored.save(b);
+  EXPECT_EQ(a.buffer(), b.buffer());
+  EXPECT_GT(live.resting(), 0u);
+  EXPECT_EQ(restored.max_session(), live.max_session());
+}
+
+TEST(Snapshot, FileRoundTripAndCorruption) {
+  const auto path = temp_path("snap");
+  std::vector<std::byte> payload(10'000);
+  for (std::size_t i = 0; i < payload.size(); ++i) payload[i] = std::byte(i * 7);
+  ASSERT_TRUE(write_snapshot(path, payload));
+  std::vector<std::byte> back;
+  ASSERT_TRUE(read_snapshot(path, back));
+  EXPECT_EQ(back, payload);
+  {
+    std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+    f.seekp(100);
+    f.put('\x01');
+  }
+  EXPECT_FALSE(read_snapshot(path, back));
+  std::filesystem::remove(path);
+}
+
+TEST(Snapshot, RejectsDifferentConfiguration) {
+  NullSink sink;
+  Engine<NullSink> a(EngineConfig{1, 1000, 64}, sink);
+  ByteWriter w;
+  a.save(w);
+  Engine<NullSink> b(EngineConfig{1, 1000, 128}, sink);
+  ByteReader r(w.buffer().data(), w.buffer().size());
+  EXPECT_FALSE(b.load(r));
 }

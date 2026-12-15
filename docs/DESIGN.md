@@ -98,9 +98,26 @@ previous run are closed by appending synthetic `Disconnect` inputs, so
 cancel-on-disconnect still applies and the journal remains the complete
 history.
 
-Not done yet: snapshots to bound replay time (replay runs at ~10 M inputs/s,
-so a day of a busy book is seconds), and replication — the natural next step
-is to stream the journal to a hot standby that applies the same inputs.
+**Snapshots and rotation.** When the journal passes `--snapshot-mb` the
+matching thread (between batches, so the engine is quiescent) serializes the
+engine: counters, open sessions, and per book the generation of every pool
+slot, the free-list order and the resting orders in queue order — everything
+that influences *future* outputs, so future order ids come out the same. The
+file is written to `.tmp`, fsynced, renamed, the directory fsynced; only then
+is the journal truncated and restarted with a base record holding the
+snapshot's sequence number. A crash between rename and truncate leaves
+journal records the snapshot already covers; recovery skips them by sequence
+number and refuses to start if the journal does not continue the snapshot.
+`Snapshot.SnapshotPlusTailEqualsLive` checks that snapshot + tail replay gives
+a byte-identical state to an engine that never stopped.
+
+The snapshot is synchronous: ~35 ms for three books with 512 K-order pools
+(12 MB, dominated by the slot generations), paid once per 256 MiB of journal.
+A production system would snapshot on a replica, or `fork()` and let
+copy-on-write keep the matching thread running.
+
+Not done yet: replication — the natural next step is to stream the journal
+to a hot standby that applies the same inputs and can take over.
 
 ## 5. Protocol
 
@@ -118,7 +135,8 @@ consistent with the live stream by construction, no sequence-number stitching.
   naive `std::map` + `std::list` model; trades, cancels and the full L2 book
   must agree after every command.
 - **Determinism**: same input → byte-identical output stream.
-- **Journal**: round trip, torn tail, corrupted byte, replay equals live state.
+- **Journal and snapshots**: round trip, torn tail, corrupted byte, replay
+  equals live state, snapshot + tail equals live state, config mismatch refused.
 - Bitmap against `std::set`, histogram accuracy, SPSC with two threads
   (10 M items, also under ThreadSanitizer); whole suite under ASan + UBSan.
 - Go side: codec golden tests and fuzzing, gateway and histogram tests.

@@ -5,6 +5,7 @@
 #include <utility>
 #include <vector>
 
+#include "flint/bytes.hpp"
 #include "flint/price_bitmap.hpp"
 #include "flint/types.hpp"
 
@@ -196,6 +197,75 @@ class OrderBook {
   template <class Fn>
   void for_each_order(Side s, Price p, Fn&& fn) const {
     for (std::uint32_t i = levels(s)[std::size_t(p)].head; i != kNullIndex; i = pool_[i].next) fn(pool_[i]);
+  }
+
+  // ---- snapshot -----------------------------------------------------------
+  // Captures everything that influences future outputs: the generation of
+  // every pool slot (future order ids), the free-list order (which slot the
+  // next order gets) and the resting orders in queue order.
+
+  struct SnapOrder {
+    std::uint64_t id, client_tag;
+    Price price;
+    Qty qty;
+    SessionId session;
+    std::uint8_t side;
+    std::uint8_t pad[3];
+  };
+
+  void save(ByteWriter& w) const {
+    w.put<std::uint32_t>(symbol_);
+    w.put<std::uint32_t>(max_price_);
+    w.put<std::uint64_t>(pool_.size());
+    std::vector<std::uint32_t> gens(pool_.size());
+    for (std::size_t i = 0; i < pool_.size(); ++i) gens[i] = std::uint32_t(pool_[i].id >> 32);
+    w.put_array(gens.data(), gens.size());
+    w.put_array(free_.data(), free_.size());
+    std::vector<SnapOrder> orders;
+    orders.reserve(resting());
+    for_each_level([&](Side s, Price p, const Level&) {
+      for_each_order(s, p, [&](const Order& o) {
+        orders.push_back({o.id, o.client_tag, o.price, o.qty, o.session, std::uint8_t(o.side), {}});
+      });
+    });
+    w.put_array(orders.data(), orders.size());
+  }
+
+  // Load into a freshly constructed book with the same configuration.
+  bool load(ByteReader& r) {
+    std::uint32_t sym, maxp;
+    std::uint64_t cap;
+    if (!r.get(sym) || !r.get(maxp) || !r.get(cap)) return false;
+    if (sym != symbol_ || maxp != max_price_ || cap != pool_.size() || resting() != 0) return false;
+    std::vector<std::uint32_t> gens, freelist;
+    std::vector<SnapOrder> orders;
+    if (!r.get_array(gens, pool_.size()) || gens.size() != pool_.size()) return false;
+    if (!r.get_array(freelist, pool_.size())) return false;
+    if (!r.get_array(orders, pool_.size()) || freelist.size() + orders.size() != pool_.size()) return false;
+    for (std::size_t i = 0; i < pool_.size(); ++i) {
+      pool_[i] = Order{};
+      pool_[i].id = (std::uint64_t(gens[i]) << 32) | i;
+    }
+    for (const SnapOrder& so : orders) {
+      const std::uint32_t slot = std::uint32_t(so.id);
+      if (slot >= pool_.size() || pool_[slot].live || so.id != pool_[slot].id || !valid_price(so.price) ||
+          so.qty == 0 || so.side > 1)
+        return false;
+      Order& o = pool_[slot];
+      o.client_tag = so.client_tag;
+      o.price = so.price;
+      o.qty = so.qty;
+      o.session = so.session;
+      o.side = Side(so.side);
+      o.live = true;
+      rest(o);  // in saved order => same queue positions
+    }
+    for (std::uint32_t slot : freelist)
+      if (slot >= pool_.size() || pool_[slot].live) return false;
+    free_ = std::move(freelist);
+    for (auto& d : dirty_) levels(d.side)[std::size_t(d.price)].dirty = false;
+    dirty_.clear();
+    return true;
   }
 
  private:

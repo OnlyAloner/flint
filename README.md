@@ -14,8 +14,8 @@ browser, synthetic market makers and takers, and a live trading terminal.
   generation-tagged ids, intrusive FIFO levels, a 64-ary price bitmap for O(1)
   best-price recovery, SPSC rings between the I/O and matching threads.
 - **Crash-safe by construction**: inputs are journaled (CRC32C, group commit)
-  *before* any of their outputs become visible; restart replays the journal
-  and rebuilds the exact book, ids and queue positions.
+  *before* any of their outputs become visible; snapshots bound the replay;
+  restart rebuilds the exact book, ids and queue positions.
 - Tested against a naive reference model on 1 M random commands, plus
   determinism, journal-corruption, ASan/UBSan and TSan runs in CI.
 
@@ -108,6 +108,7 @@ the book comes back exactly as it was.
 --orders-per-book N    order pool size per book (524288)
 --journal FILE         input journal; replayed on start
 --durability MODE      none | write | fsync   (write)
+--snapshot-mb N        snapshot + rotate the journal past N MiB (256)
 --busy-poll            never sleep (lowest latency, burns 2 cores)
 --cpu-match N / --cpu-io N   pin threads
 --verbose              per-second stats on stderr
