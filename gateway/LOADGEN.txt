@@ -1,0 +1,49 @@
+# flint-loadgen against flint-engine (--journal /tmp/flint-test.journal, default --durability write, no --busy-poll)
+# while flint-gateway (market data + stats) and flint-bots (1500 msg/s) were connected to the same engine.
+# Command: bin/flint-loadgen --conns 4 --duration 10s
+
+flint-loadgen: 4 connections, unlimited rate, window 256/conn, 10s (+1s warmup excluded from RTT), cancel ratio 0.45
+host: linux/amd64, 44 CPUs, go1.26.8
+
+ sec       sent/s       resp/s    fills/s   engine per-input latency (p50 / p99 / p99.9 / max)
+   1      1895854      1895196     446960   97ns / 543ns / 1.0µs / 29.6µs
+   2      1947779      1947586     458320   79ns / 423ns / 751ns / 48.8µs
+   3      1957199      1957482     459305   85ns / 447ns / 783ns / 36.4µs
+   4      1927741      1927640     453101   85ns / 447ns / 767ns / 38.3µs
+   5      1930095      1930099     453875   75ns / 399ns / 703ns / 45.6µs
+   6      1920043      1920218     451174   75ns / 399ns / 703ns / 12.5µs
+   7      1973705      1973642     462542   75ns / 383ns / 671ns / 23.8µs
+   8      1946303      1946181     455547   75ns / 383ns / 671ns / 23.3µs
+   9      2015288      2015348     471756   75ns / 375ns / 655ns / 20.7µs
+  10      1953688      1953658     458152   75ns / 383ns / 655ns / 28.7µs
+
+throughput: 21405455 requests in 11.0s = 1944777 req/s (21405455 responses, 11839740 acks, 9302330 cancels, 263385 rejects, 5024990 fills)
+round trip, request -> Ack/Cancelled/Reject over TCP loopback (19522973 samples):
+  min 58.2µs  p50 305.2µs  p90 495.6µs  p99 679.9µs  p99.9 819.2µs  p99.99 929.8µs  max 1.18ms
+  (closed loop with 256 requests in flight per connection: RTT includes queueing behind them)
+engine matching thread, per input (median of 10 busy seconds): p50 75ns  p99 399ns  p99.9 703ns; worst max 48.8µs; peak 2019154 inputs/s
+
+
+# Command: bin/flint-loadgen --conns 4 --duration 10s --rate 100000   (open loop, uncongested latency)
+
+flint-loadgen: 4 connections, open loop at 100000 req/s, window 256/conn, 10s (+1s warmup excluded from RTT), cancel ratio 0.45
+host: linux/amd64, 44 CPUs, go1.26.8
+
+ sec       sent/s       resp/s    fills/s   engine per-input latency (p50 / p99 / p99.9 / max)
+   1       100691       100679      22791   139ns / 751ns / 1.3µs / 15.7µs
+   2       100005       100003      21242   127ns / 639ns / 1.2µs / 9.0µs
+   3        99993        99995      20998   109ns / 439ns / 751ns / 10.0µs
+   4       100002       100006      20701   101ns / 391ns / 639ns / 4.8µs
+   5        99999        99997      21890   103ns / 407ns / 719ns / 6.6µs
+   6       100002       100001      20838   115ns / 591ns / 1.2µs / 16.3µs
+   7        99999        99998      21213   127ns / 559ns / 1.1µs / 11.3µs
+   8        99999       100001      20941   107ns / 447ns / 815ns / 18.1µs
+   9       100000       100000      20977   101ns / 399ns / 671ns / 9.4µs
+  10        99999       100001      20589   105ns / 415ns / 719ns / 7.9µs
+  11       100002        99998      20948   107ns / 431ns / 703ns / 7.2µs
+
+throughput: 1100695 requests in 11.0s = 99999 req/s (1100695 responses, 607727 acks, 491525 cancels, 1443 rejects, 233128 fills)
+round trip, request -> Ack/Cancelled/Reject over TCP loopback (1000695 samples):
+  min 29.9µs  p50 124.9µs  p90 175.1µs  p99 240.6µs  p99.9 288.8µs  p99.99 346.1µs  max 688.4µs
+  (open loop: measured from each request's scheduled send time, so stalls are not hidden)
+engine matching thread, per input (median of 10 busy seconds): p50 107ns  p99 439ns  p99.9 751ns; worst max 18.1µs; peak 101515 inputs/s

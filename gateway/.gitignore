@@ -1,0 +1,5 @@
+/bin/
+/flint-*
+*.test
+*.out
+/cover.html

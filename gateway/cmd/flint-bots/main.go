@@ -1,0 +1,54 @@
+// Command flint-bots drives the live demo with synthetic order flow: market
+// makers around a random-walk fair value and IOC/market takers, each bot on
+// its own engine session. Round-trip latency percentiles are logged every
+// --report interval.
+package main
+
+import (
+	"context"
+	"flag"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/OnlyAloner/flint/gateway/internal/bots"
+	"github.com/OnlyAloner/flint/gateway/internal/cli"
+)
+
+func main() {
+	var (
+		engine   = flag.String("engine", cli.Env("FLINT_ENGINE_ADDR", "127.0.0.1:9130"), "engine address (env FLINT_ENGINE_ADDR)")
+		rate     = flag.Float64("rate", 1500, "total messages per second across all bots")
+		makers   = flag.Int("makers", 3, "market makers per symbol")
+		takers   = flag.Int("takers", 3, "takers")
+		levels   = flag.Int("levels", 10, "quote levels per side per maker")
+		maxPrice = flag.Int64("max-price", 262144, "engine max price (ticks)")
+		report   = flag.Duration("report", 10*time.Second, "latency report interval")
+		seed     = flag.Uint64("seed", uint64(time.Now().UnixNano()), "random seed")
+		logLevel = flag.String("log-level", "info", "debug | info | warn | error")
+	)
+	flag.Parse()
+	log := cli.Logger(*logLevel)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	cfg := bots.Config{
+		Addr: *engine,
+		Symbols: []bots.Symbol{
+			{ID: 1, Mid: 12000}, // ACME 120.00
+			{ID: 2, Mid: 4550},  // INIT  45.50
+			{ID: 3, Mid: 98000}, // ZETA 980.00
+		},
+		MaxPrice:        *maxPrice,
+		Rate:            *rate,
+		MakersPerSymbol: *makers,
+		Takers:          *takers,
+		Levels:          *levels,
+		ReportEvery:     *report,
+		Seed:            *seed,
+		Logger:          log,
+	}
+	log.Info("flint-bots starting", "engine", *engine, "rate", *rate, "makers", *makers*len(cfg.Symbols), "takers", *takers)
+	_ = bots.Run(ctx, cfg, nil)
+}
