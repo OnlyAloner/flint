@@ -29,6 +29,7 @@ type Config struct {
 	Symbols         []Symbol
 	MaxPrice        int64
 	Rate            float64 // total messages per second across all bots
+	TakerShare      float64 // fraction of Rate given to takers (default 0.25)
 	MakersPerSymbol int
 	Takers          int
 	Levels          int           // quote levels per side per maker
@@ -76,8 +77,12 @@ func Run(ctx context.Context, cfg Config, onReport func(Report)) error {
 	if nMakers+cfg.Takers == 0 {
 		return fmt.Errorf("bots: nothing to run")
 	}
-	// Makers carry ~75% of the flow (quotes and requotes), takers the rest.
-	makerRate, takerRate := cfg.Rate*0.75, cfg.Rate*0.25
+	// Makers carry most of the flow (quotes and requotes), takers the rest.
+	share := cfg.TakerShare
+	if share <= 0 || share >= 1 {
+		share = 0.25
+	}
+	makerRate, takerRate := cfg.Rate*(1-share), cfg.Rate*share
 	if cfg.Takers == 0 {
 		makerRate = cfg.Rate
 	}

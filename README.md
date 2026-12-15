@@ -5,7 +5,8 @@ input journal, a **Go gateway** that streams its binary market data to the
 browser, synthetic market makers and takers, and a live trading terminal.
 
 **Live demo: [flint.onlyalonery.uz](https://flint.onlyalonery.uz)** — synthetic market makers and takers
-trade three instruments; you can place orders too (simulated, no real money).
+trade three instruments at ~800 k messages per second; you can place orders
+too (simulated, no real money).
 
 ![Flint terminal](docs/img/ui-desktop.png)
 
@@ -70,9 +71,12 @@ flow around a drifting mid — 57 % new orders (8 % marketable), 35 % cancels
 | best price after the top level empties, next level 250 k ticks away | 1.7 ns |
 | SPSC ring push + pop | 2.4 ns |
 
-The live demo shows higher per-input numbers (hundreds of ns): at ~1.5 k
-msg/s without `--busy-poll` the threads park between messages, so every input
-starts with cold caches. Under load they stay hot, as below.
+**Live demo**: six bot processes (30 market makers, 20 quote levels each,
+10 % aggressive flow) push **~770 k–900 k msg/s** through the engine over TCP;
+matching p50 ~165 ns, p99 ~0.7–0.9 µs per input, with background snapshots
+every ~20 s. At low rates the per-input numbers are higher (hundreds of ns at
+p50): without `--busy-poll` the threads park between messages and every input
+starts with cold caches.
 
 **Over TCP** (gateway `flint-loadgen`, loopback, round trip NewOrder → Ack):
 see [`gateway/LOADGEN.txt`](gateway/LOADGEN.txt).

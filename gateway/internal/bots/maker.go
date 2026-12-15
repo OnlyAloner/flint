@@ -214,11 +214,11 @@ func (m *maker) requote() {
 		}
 	}
 	// Spare budget: realistic churn. Shrinking keeps queue priority.
-	for m.cr.n >= 1 {
+	for tries := 4 * m.levels; m.cr.n >= 1 && tries > 0; tries-- {
 		r := slotRef{wire.Side(m.rng.IntN(2)), m.rng.IntN(m.levels)}
 		s := m.slot(r)
 		if s.state != slotLive {
-			return
+			continue // in flight; try another quote rather than waste the tick
 		}
 		m.cr.take()
 		switch {

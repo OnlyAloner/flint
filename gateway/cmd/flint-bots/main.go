@@ -20,6 +20,7 @@ func main() {
 	var (
 		engine   = flag.String("engine", cli.Env("FLINT_ENGINE_ADDR", "127.0.0.1:9130"), "engine address (env FLINT_ENGINE_ADDR)")
 		rate     = flag.Float64("rate", 1500, "total messages per second across all bots")
+		share    = flag.Float64("taker-share", 0.25, "fraction of the rate sent by takers (aggressive IOC/market)")
 		makers   = flag.Int("makers", 3, "market makers per symbol")
 		takers   = flag.Int("takers", 3, "takers")
 		levels   = flag.Int("levels", 10, "quote levels per side per maker")
@@ -42,6 +43,7 @@ func main() {
 		},
 		MaxPrice:        *maxPrice,
 		Rate:            *rate,
+		TakerShare:      *share,
 		MakersPerSymbol: *makers,
 		Takers:          *takers,
 		Levels:          *levels,
