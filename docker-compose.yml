@@ -1,4 +1,6 @@
 # Engine + gateway + synthetic traders. UI on http://localhost:8830
+# Env: FLINT_BOT_RATE (msgs/s, default 1500), FLINT_JOURNAL_DIR (host dir for the
+# journal, e.g. /dev/shm/flint to keep a high-rate demo off the SSD), FLINT_PORT.
 x-logging: &logging
   driver: json-file
   options: { max-size: "10m", max-file: "3" }
@@ -8,7 +10,7 @@ services:
     build: ./engine
     image: flint-engine
     restart: unless-stopped
-    volumes: [journal:/data]
+    volumes: ["${FLINT_JOURNAL_DIR:-journal}:/data"]
     logging: *logging
 
   gateway:

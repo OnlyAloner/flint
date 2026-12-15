@@ -49,17 +49,21 @@ func (t *taker) loop(ctx context.Context) {
 			if !connected {
 				continue
 			}
-			if burst == 0 {
-				burst = 2 + t.rng.IntN(12)
+			// Spend all credits earned this tick in random-sized bursts, so the
+			// configured rate is reachable at any tick length.
+			for {
+				if burst == 0 {
+					burst = 2 + t.rng.IntN(12)
+				}
+				if t.cr.n < float64(burst) {
+					break
+				}
+				for range burst {
+					t.cr.take()
+					t.fire()
+				}
+				burst = 0
 			}
-			if t.cr.n < float64(burst) {
-				continue
-			}
-			for range burst {
-				t.cr.take()
-				t.fire()
-			}
-			burst = 0
 		}
 	}
 }
