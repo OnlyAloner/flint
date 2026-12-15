@@ -98,23 +98,34 @@ previous run are closed by appending synthetic `Disconnect` inputs, so
 cancel-on-disconnect still applies and the journal remains the complete
 history.
 
-**Snapshots and rotation.** When the journal passes `--snapshot-mb` the
-matching thread (between batches, so the engine is quiescent) serializes the
-engine: counters, open sessions, and per book the generation of every pool
-slot, the free-list order and the resting orders in queue order — everything
-that influences *future* outputs, so future order ids come out the same. The
-file is written to `.tmp`, fsynced, renamed, the directory fsynced; only then
-is the journal truncated and restarted with a base record holding the
-snapshot's sequence number. A crash between rename and truncate leaves
-journal records the snapshot already covers; recovery skips them by sequence
-number and refuses to start if the journal does not continue the snapshot.
-`Snapshot.SnapshotPlusTailEqualsLive` checks that snapshot + tail replay gives
-a byte-identical state to an engine that never stopped.
+**Segments and background snapshots.** The journal is a sequence of segment
+files named by their base sequence number. When the current segment passes
+`--snapshot-mb`, the matching thread (between batches, engine quiescent)
+rotates to a new segment starting at sequence S and calls `fork()` — the
+Redis BGSAVE approach. The child holds a copy-on-write image of the engine at
+exactly S: it serializes counters, open sessions and, per book, the
+generation of every pool slot, the free-list order and the resting orders in
+queue order (everything that influences *future* outputs, so future order ids
+come out the same); writes the file to `.tmp`, fsyncs, renames, fsyncs the
+directory; deletes the segments the snapshot covers; exits. The parent reaps
+it from its once-a-second housekeeping.
 
-The snapshot is synchronous: ~35 ms for three books with 512 K-order pools
-(12 MB, dominated by the slot generations), paid once per 256 MiB of journal.
-A production system would snapshot on a replica, or `fork()` and let
-copy-on-write keep the matching thread running.
+The matching thread only pays for `fork()` — copying page tables for
+~150 MB of pools, rings and level arrays, ~10 ms on this machine — and for the
+first write to each page while the child runs. The synchronous version this
+replaced stalled matching for ~100 ms per snapshot (serialization 37 ms,
+truncating a 256 MiB journal 29 ms, writing 10 ms); at 450 k msg/s that was
+1 % of wall time.
+
+Recovery: load the snapshot, replay every remaining segment in order, skip
+records the snapshot already covers (a crash after rotation but before the
+child finished leaves them), refuse to start on any hole in the sequence or
+a corrupt record anywhere but the tail of the last segment. Checked by
+`Snapshot.SnapshotPlusTailEqualsLive` and by `kill -9` of the engine at
+random moments under load, snapshots every few seconds.
+
+glibc keeps `malloc` usable in the child of a multi-threaded process; the
+child touches nothing else another thread might have locked.
 
 Not done yet: replication — the natural next step is to stream the journal
 to a hot standby that applies the same inputs and can take over.

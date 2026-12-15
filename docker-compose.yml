@@ -1,5 +1,5 @@
 # Engine + gateway + synthetic traders. UI on http://localhost:8830
-# Env: FLINT_BOT_RATE (msgs/s, default 1500), FLINT_JOURNAL_DIR (host dir for the
+# Env: FLINT_BOT_RATE (msgs/s per bot process, default 1500), FLINT_BOTS (processes), FLINT_JOURNAL_DIR (host dir for the
 # journal, e.g. /dev/shm/flint to keep a high-rate demo off the SSD), FLINT_PORT.
 x-logging: &logging
   driver: json-file
@@ -10,6 +10,7 @@ services:
     build: ./engine
     image: flint-engine
     restart: unless-stopped
+    command: ["--snapshot-mb", "${FLINT_SNAPSHOT_MB:-256}"]
     volumes: ["${FLINT_JOURNAL_DIR:-journal}:/data"]
     logging: *logging
 
@@ -38,6 +39,8 @@ services:
     environment:
       FLINT_ENGINE_ADDR: engine:9130
     command: ["-rate", "${FLINT_BOT_RATE:-1500}"]
+    deploy:
+      replicas: ${FLINT_BOTS:-1}  # independent bot processes; rate is per process
     depends_on:
       engine: { condition: service_healthy }
       gateway: { condition: service_started }

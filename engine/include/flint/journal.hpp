@@ -38,10 +38,10 @@ class JournalWriter {
   bool is_open() const noexcept { return fd_ >= 0; }
 
   void append(SessionId session, const void* frame, std::uint16_t len);
-  // Start a new segment: truncate the file and write a base record saying
-  // that the next record is input number base_seq + 1.
-  void reset(std::uint64_t base_seq);
+  // Base record: the next record in this file is input number base_seq + 1.
   void append_base(std::uint64_t base_seq);
+  // Close the current file (after flushing it) and continue in a new one.
+  bool rotate(const std::string& new_path, std::uint64_t base_seq, bool fsync_old);
   void flush();  // write(2) the buffer
   void sync();   // flush + fdatasync
   bool pending() const noexcept { return used_ != 0; }
@@ -62,6 +62,12 @@ inline constexpr std::uint8_t kJournalBase = 0x7E;
 bool write_snapshot(const std::string& path, const std::vector<std::byte>& payload);
 // Returns false if the snapshot is missing or fails its checks.
 bool read_snapshot(const std::string& path, std::vector<std::byte>& payload);
+
+// The journal is a sequence of segment files `<prefix>.<base_seq, 20 digits>`
+// (plus, for compatibility, a bare `<prefix>` from older versions, which
+// sorts first). Snapshots let older segments be deleted.
+std::string segment_path(const std::string& prefix, std::uint64_t base_seq);
+std::vector<std::string> list_segments(const std::string& prefix);
 
 struct ReplayResult {
   std::uint64_t records = 0;

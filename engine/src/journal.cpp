@@ -3,7 +3,9 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
+#include <filesystem>
 #include <cerrno>
 #include <cstring>
 #include <stdexcept>
@@ -111,13 +113,43 @@ void JournalWriter::append_base(std::uint64_t base_seq) {
   append(0, &rec, sizeof rec);
 }
 
-void JournalWriter::reset(std::uint64_t base_seq) {
-  used_ = 0;
-  if (::ftruncate(fd_, 0) != 0 || ::lseek(fd_, 0, SEEK_SET) < 0)
-    throw std::runtime_error(std::string("journal reset: ") + std::strerror(errno));
+bool JournalWriter::rotate(const std::string& new_path, std::uint64_t base_seq, bool fsync_old) {
+  if (fsync_old) sync(); else flush();
+  const int fd = ::open(new_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  if (fd < 0) return false;
+  ::close(fd_);
+  fd_ = fd;
   written_ = 0;
   append_base(base_seq);
-  sync();
+  flush();
+  return true;
+}
+
+std::string segment_path(const std::string& prefix, std::uint64_t base_seq) {
+  char buf[32];
+  std::snprintf(buf, sizeof buf, ".%020llu", static_cast<unsigned long long>(base_seq));
+  return prefix + buf;
+}
+
+std::vector<std::string> list_segments(const std::string& prefix) {
+  namespace fs = std::filesystem;
+  const fs::path pp(prefix);
+  const fs::path dir = pp.has_parent_path() ? pp.parent_path() : fs::path(".");
+  const std::string base = pp.filename().string();
+  std::vector<std::pair<std::uint64_t, std::string>> segs;
+  std::error_code ec;
+  if (fs::exists(pp, ec)) segs.emplace_back(0, prefix);  // legacy single file first
+  for (const auto& e : fs::directory_iterator(dir, ec)) {
+    const std::string name = e.path().filename().string();
+    if (name.size() != base.size() + 21 || name.compare(0, base.size() + 1, base + ".") != 0) continue;
+    const std::string digits = name.substr(base.size() + 1);
+    if (digits.find_first_not_of("0123456789") != std::string::npos) continue;
+    segs.emplace_back(std::stoull(digits) + 1, e.path().string());  // +1 keeps legacy (0) first
+  }
+  std::sort(segs.begin(), segs.end());
+  std::vector<std::string> out;
+  for (auto& [k, path] : segs) out.push_back(path);
+  return out;
 }
 
 bool write_snapshot(const std::string& path, const std::vector<std::byte>& payload) {
