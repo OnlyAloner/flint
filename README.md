@@ -7,7 +7,7 @@ browser, synthetic market makers and takers, and a live trading terminal.
 **Live demo: [flint.onlyalonery.uz](https://flint.onlyalonery.uz)** — an agent-based market
 (market makers with inventory risk, an uninformed crowd with clustered order
 flow, informed traders around a hidden value with news jumps) trades three
-instruments at ~770 k messages per second; you can place orders too
+instruments at ~3 M messages per second; you can place orders too
 (simulated, no real money). How the agents work: [`docs/DESIGN.md` §7](docs/DESIGN.md).
 
 ![Flint terminal](docs/img/ui-desktop.png)
