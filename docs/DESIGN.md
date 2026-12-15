@@ -1,0 +1,130 @@
+# Flint — design notes
+
+Flint is a small exchange: a C++20 matching engine, a Go gateway that turns
+its binary stream into WebSocket market data, synthetic traders, and a
+browser terminal. This document explains the decisions that matter for
+latency and correctness and the trade-offs behind them.
+
+```
+ bots (Go) ──TCP──┐                                   ┌──WS──> browsers
+ loadgen  ──TCP──┐│                                   │
+                 ▼▼                                   │
+           ┌───────────┐  SPSC   ┌──────────────┐ SPSC ┌───────────┐  TCP  ┌────────────┐
+ sockets ─>│ I/O thread │──────> │ matching thr. │────> │ I/O thread │─────> │ Go gateway │
+           │  (epoll)   │  in_   │ Engine+books  │ out_ │  fan-out   │       │ L2, candles│
+           └───────────┘         └──────┬───────┘      └───────────┘       └────────────┘
+                                        │ write-ahead
+                                        ▼
+                                   input journal
+```
+
+## 1. Single-threaded matching
+
+All engine state is owned by one thread. There are no locks, atomics or
+shared pointers in the book, and a command runs from start to finish without
+being interleaved with another. Matching is inherently sequential (price-time
+priority is a total order), so extra threads would only add coordination.
+Scaling out is by **symbol sharding**: books are independent, so N engines can
+each own a subset of symbols behind the same gateway.
+
+The engine core (`Engine`, `OrderBook`) has no sockets, threads or clocks; the
+caller passes the timestamp. That makes it a pure function of its input
+sequence, which is what the tests and the journal rely on.
+
+## 2. Order book layout
+
+| Structure | Choice | Why |
+|---|---|---|
+| Orders | pre-allocated pool, free list (LIFO) | no allocation on the hot path; recently freed slot is still in cache |
+| Order id | `(generation << 32) \| slot` | O(1) lookup with no hash map; a stale id fails the generation check instead of hitting a reused slot |
+| Price level | array indexed by tick, intrusive doubly linked FIFO of pool indices | O(1) add / cancel / pop-front; 32-bit links halve the pointer footprint |
+| Best price | cached `best_bid`/`best_ask` + three-level 64-ary bitmap | after the top level empties, the next one is found in ≤ 6 word ops (`countr_zero` / `countl_zero`) however far it is — no linear scan of empty ticks |
+| Events | `Listener` template parameter | static dispatch, inlined; no virtual calls per fill |
+| Market data | levels touched by one command are marked dirty and published once, after the command | a sweep through 5 levels gives 5 updates, not one per fill |
+
+A dense tick array assumes a bounded price range per instrument
+(`--max-price`, ≤ 262 144 ticks). That is true for listed instruments with
+daily price bands; for unbounded ranges the array would become a sliding
+window around the mid or a sparse map.
+
+Cancel-on-disconnect walks the book (O(resting orders)) instead of keeping a
+per-session index: disconnects are rare, and the index would cost on every
+add and fill.
+
+## 3. Threads and queues
+
+Two threads talk through two bounded single-producer/single-consumer rings:
+
+- each side keeps a *cached* copy of the other side's index and only reloads
+  the shared atomic when the cache says full/empty, so in steady state a push
+  touches no cache line owned by the other core;
+- head and tail are on separate cache lines; acquire/release only, no CAS.
+
+Back-pressure is explicit. If the inbound ring is full the I/O thread stops
+parsing (bytes stay in the socket buffer, TCP pushes back on the client). If
+the outbound ring is full the matching thread waits. A client that does not
+read its data is disconnected once its write buffer passes 64 MiB, so one slow
+consumer cannot stall everybody else.
+
+Idle behaviour: both threads spin for 200 µs after the last activity, then
+park (condition variable / `epoll_wait` + `eventfd`). The wake-up uses a
+Dekker-style handshake (sleep flag + `seq_cst` fence on both sides), with a
+timeout as a safety net. `--busy-poll` never parks — the lowest latency, two
+cores at 100 %. `--cpu-match` / `--cpu-io` pin the threads.
+
+## 4. Durability: journal first, then publish
+
+The journal stores **inputs**, not state. Because the engine is
+deterministic, replaying the inputs reproduces the same book, the same order
+ids, the same queue positions and the same sequence numbers
+(`Journal.ReplayRebuildsIdenticalBook`).
+
+Per batch of up to 256 inputs the matching thread:
+
+1. appends each input to the journal buffer and applies it to the engine,
+   *staging* the outputs in the outbound ring (written but not visible);
+2. writes the journal buffer (`write(2)`, plus `fdatasync` in `fsync` mode);
+3. publishes all staged outputs with one release store.
+
+No client can see an ack or a fill for an input that is not in the journal.
+`--durability write` survives a crash of the process (data is in the page
+cache); `fsync` also survives a power loss, at the price of one disk flush
+per batch — group commit keeps that cost shared across everything that
+arrived during the previous flush.
+
+Records carry a CRC32C (hardware `crc32` instruction). Recovery stops at the
+first torn or corrupt record and truncates the file there. Sessions from the
+previous run are closed by appending synthetic `Disconnect` inputs, so
+cancel-on-disconnect still applies and the journal remains the complete
+history.
+
+Not done yet: snapshots to bound replay time (replay runs at ~10 M inputs/s,
+so a day of a busy book is seconds), and replication — the natural next step
+is to stream the journal to a hot standby that applies the same inputs.
+
+## 5. Protocol
+
+Fixed-size little-endian frames with naturally aligned fields
+(`docs/PROTOCOL.md`); every offset is pinned by a `static_assert` in C++ and a
+golden test in Go. Book updates carry absolute level state, so a consumer
+heals from a lost update on the next one for the same level, and a new
+subscriber gets a snapshot that is produced on the matching thread —
+consistent with the live stream by construction, no sequence-number stitching.
+
+## 6. Testing
+
+- **Differential test**: 1 M random commands (limit/market, GTC/IOC/FOK,
+  cancel, modify, mass cancel) run through the book and through a deliberately
+  naive `std::map` + `std::list` model; trades, cancels and the full L2 book
+  must agree after every command.
+- **Determinism**: same input → byte-identical output stream.
+- **Journal**: round trip, torn tail, corrupted byte, replay equals live state.
+- Bitmap against `std::set`, histogram accuracy, SPSC with two threads
+  (10 M items, also under ThreadSanitizer); whole suite under ASan + UBSan.
+- Go side: codec golden tests and fuzzing, gateway and histogram tests.
+
+## 7. Numbers
+
+See the README for the current table and the exact commands. Measured on an
+Intel Xeon E5-2696 v4 (Broadwell, 2016, 2.2 GHz) — a modern desktop core is
+roughly 1.5–2× faster per thread.

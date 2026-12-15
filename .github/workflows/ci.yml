@@ -1,0 +1,52 @@
+name: ci
+on:
+  push:
+  pull_request:
+
+jobs:
+  engine:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: release
+            flags: -DCMAKE_BUILD_TYPE=Release
+          - name: asan-ubsan
+            flags: -DCMAKE_BUILD_TYPE=Debug -DFLINT_SANITIZE=ON -DFLINT_BENCH=OFF
+          - name: tsan
+            flags: -DCMAKE_BUILD_TYPE=RelWithDebInfo -DFLINT_TSAN=ON -DFLINT_BENCH=OFF
+    name: engine (${{ matrix.name }})
+    steps:
+      - uses: actions/checkout@v4
+      - name: deps
+        run: sudo apt-get update && sudo apt-get install -y g++-14 ninja-build libgtest-dev libbenchmark-dev
+      - name: build
+        working-directory: engine
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=g++-14 -DFLINT_ARCH=x86-64-v2 ${{ matrix.flags }}
+          ninja -C build
+      - name: test
+        working-directory: engine/build
+        run: ctest --output-on-failure -j4
+      - name: bench (smoke)
+        if: matrix.name == 'release'
+        working-directory: engine/build
+        run: ./flint-bench 2000000
+
+  gateway:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: gateway/go.mod
+      - name: vet
+        working-directory: gateway
+        run: go vet ./...
+      - name: test
+        working-directory: gateway
+        run: go test -race ./...
+      - name: fuzz (30s)
+        working-directory: gateway
+        run: go test ./internal/wire -run '^$' -fuzz FuzzDecode -fuzztime 30s

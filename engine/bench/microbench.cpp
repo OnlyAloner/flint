@@ -37,21 +37,20 @@ static void BM_AddCancel(benchmark::State& st) {
 }
 BENCHMARK(BM_AddCancel);
 
-// Aggressive IOC that takes one level, then the level is replenished.
-static void BM_MatchOneLevel(benchmark::State& st) {
+// N makers rest at one level, then one IOC sweeps them all. Items = orders
+// processed (N makers + 1 taker); every maker produces a trade and two fills.
+static void BM_RestAndSweep(benchmark::State& st) {
   NoopListener l;
   OrderBook<NoopListener> b(1, 1u << 18, 1u << 16, l);
   const int depth = int(st.range(0));
   for (auto _ : st) {
-    st.PauseTiming();
     for (int i = 0; i < depth; ++i) b.add(1, 0, Side::Sell, OrdType::Limit, Tif::Gtc, 100'000, 1);
-    st.ResumeTiming();
     b.add(2, 0, Side::Buy, OrdType::Limit, Tif::Ioc, 100'000, Qty(depth));
   }
-  st.SetItemsProcessed(st.iterations() * depth);
+  st.SetItemsProcessed(st.iterations() * (depth + 1));
   benchmark::DoNotOptimize(l.n);
 }
-BENCHMARK(BM_MatchOneLevel)->Arg(1)->Arg(16)->Arg(256);
+BENCHMARK(BM_RestAndSweep)->Arg(1)->Arg(16)->Arg(256);
 
 // Best-price recovery when the top level is swept and the next one is far.
 static void BM_BitmapNextFar(benchmark::State& st) {
