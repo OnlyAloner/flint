@@ -26,6 +26,8 @@ func main() {
 		makers   = flag.Int("makers", 3, "market makers per symbol")
 		takers   = flag.Int("takers", 3, "uninformed crowd sessions (each trades every symbol)")
 		informed = flag.Int("informed", 2, "informed traders per symbol (they see the hidden value)")
+		whales   = flag.Int("whales", 1, "whales per symbol (parent orders of many times the book over minutes)")
+		whaleGap = flag.Duration("whale-idle", 2*time.Minute, "mean pause between a whale's campaigns")
 		levels   = flag.Int("levels", 10, "quote levels per side per maker")
 		maxPrice = flag.Int64("max-price", 262144, "engine max price (ticks)")
 		report   = flag.Duration("report", 10*time.Second, "latency report interval")
@@ -55,12 +57,14 @@ func main() {
 		MakersPerSymbol:   *makers,
 		Takers:            *takers,
 		InformedPerSymbol: *informed,
+		WhalesPerSymbol:   *whales,
+		WhaleIdle:         *whaleGap,
 		Workers:           *workers,
 		Levels:            *levels,
 		ReportEvery:       *report,
 		Seed:              *seed,
 		Logger:            log,
 	}
-	log.Info("flint-bots starting", "engine", *engine, "rate", *rate, "makers", *makers*len(cfg.Symbols), "crowd", *takers, "informed", *informed*len(cfg.Symbols))
+	log.Info("flint-bots starting", "engine", *engine, "rate", *rate, "makers", *makers*len(cfg.Symbols), "crowd", *takers, "informed", *informed*len(cfg.Symbols), "whales", *whales*len(cfg.Symbols))
 	_ = bots.Run(ctx, cfg, nil)
 }

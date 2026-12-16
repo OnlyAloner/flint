@@ -56,7 +56,7 @@ services:
     restart: unless-stopped
     environment:
       FLINT_ENGINE_ADDR: engine:9130
-    command: ["-rate", "${FLINT_BOT_RATE:-1500}", "-makers", "${FLINT_BOT_MAKERS:-3}", "-levels", "${FLINT_BOT_LEVELS:-10}", "-taker-share", "${FLINT_TAKER_SHARE:-0.25}", "-takers", "${FLINT_BOT_CROWD:-3}", "-informed", "${FLINT_BOT_INFORMED:-2}"]
+    command: ["-rate", "${FLINT_BOT_RATE:-1500}", "-makers", "${FLINT_BOT_MAKERS:-3}", "-levels", "${FLINT_BOT_LEVELS:-10}", "-taker-share", "${FLINT_TAKER_SHARE:-0.25}", "-takers", "${FLINT_BOT_CROWD:-3}", "-informed", "${FLINT_BOT_INFORMED:-2}", "-whales", "${FLINT_BOT_WHALES:-1}"]
     deploy:
       replicas: ${FLINT_BOTS:-1}  # independent bot processes; rate is per process
     stop_grace_period: 3s

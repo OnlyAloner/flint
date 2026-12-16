@@ -8,7 +8,9 @@
 //   - an uninformed crowd (noise.go) with self-exciting arrivals,
 //     heavy-tailed sizes and power-law placement of passive orders;
 //   - informed traders (informed.go) who trade mispricing and so pull the
-//     market to the value.
+//     market to the value;
+//   - whales (whale.go) working parent orders many times the book's depth
+//     over minutes: POV slicing with sweeps, icebergs, walls.
 //
 // Market data comes from one shared feed session (view.go). Every agent
 // measures request → Ack/Modified/Reject round trips.
@@ -43,17 +45,23 @@ type Config struct {
 	MakersPerSymbol   int
 	Takers            int // uninformed "crowd" sessions (each trades every symbol)
 	InformedPerSymbol int
+	WhalesPerSymbol   int
+	WhaleIdle         time.Duration // mean pause between a whale's campaigns (default 2m)
 	Levels            int           // quote levels per side per maker
 	ReportEvery       time.Duration // latency log period
 	Workers           int           // goroutines that drive the agents (default: GOMAXPROCS/2)
 	Seed              uint64
 	Logger            *slog.Logger
+
+	whaleStyles []whaleStyle // tests: the styles whales may pick (default: all)
 }
 
 // Report is one latency/throughput sample, as logged every ReportEvery.
 type Report struct {
 	Sent, Fills, Rejects uint64
 	RejectsBy            [8]uint64 // by wire.RejectReason
+	WhaleQty             uint64    // lots filled by whales
+	WhaleCampaigns       uint64    // whale campaigns finished
 	Elapsed              time.Duration
 	RTT                  *hist.Histogram
 }
@@ -70,8 +78,8 @@ func (r Report) String() string {
 		}
 		rej += " (" + strings.Join(parts, ", ") + ")"
 	}
-	return fmt.Sprintf("sent %.0f msg/s, fills %.0f/s, rejects %s | rtt p50=%s p99=%s p99.9=%s max=%s (n=%d)",
-		float64(r.Sent)/secs, float64(r.Fills)/secs, rej,
+	return fmt.Sprintf("sent %.0f msg/s, fills %.0f/s, rejects %s, whales %.0f lots/s | rtt p50=%s p99=%s p99.9=%s max=%s (n=%d)",
+		float64(r.Sent)/secs, float64(r.Fills)/secs, rej, float64(r.WhaleQty)/secs,
 		hist.Fmt(r.RTT.Quantile(0.5)), hist.Fmt(r.RTT.Quantile(0.99)),
 		hist.Fmt(r.RTT.Quantile(0.999)), hist.Fmt(r.RTT.Max()), r.RTT.Count())
 }
@@ -84,6 +92,9 @@ func Run(ctx context.Context, cfg Config, onReport func(Report)) error {
 	}
 	if cfg.ReportEvery <= 0 {
 		cfg.ReportEvery = 10 * time.Second
+	}
+	if cfg.WhaleIdle <= 0 {
+		cfg.WhaleIdle = 2 * time.Minute
 	}
 	nMakers := cfg.MakersPerSymbol * len(cfg.Symbols)
 	if nMakers+cfg.Takers == 0 {
@@ -154,13 +165,27 @@ func Run(ctx context.Context, cfg Config, onReport func(Report)) error {
 		}
 	}
 
+	// Whales send a few dozen messages a second each, outside the rate budget.
+	var whales []*whale
+	for i, s := range cfg.Symbols {
+		for k := range cfg.WhalesPerSymbol {
+			name := fmt.Sprintf("whale-%d-%d", s.ID, k)
+			b := newBase(name)
+			w := newWhale(b, s.ID, feed, values[i], s.Mid, cfg.WhaleIdle, cfg.Logger.With("bot", name),
+				cfg.Seed+uint64(3000+10*i+k))
+			w.styles = cfg.whaleStyles
+			whales = append(whales, w)
+			start(b, w)
+		}
+	}
+
 	runWorkers(ctx, &wg, muxes)
 
 	wg.Go(func() {
 		tick := time.NewTicker(cfg.ReportEvery)
 		defer tick.Stop()
 		last := time.Now()
-		var prevSent, prevFills, prevRej uint64
+		var prevSent, prevFills, prevRej, prevWhale, prevCamp uint64
 		var prevBy [8]uint64
 		for {
 			select {
@@ -181,6 +206,12 @@ func Run(ctx context.Context, cfg Config, onReport func(Report)) error {
 				for i := range r.RejectsBy {
 					r.RejectsBy[i], prevBy[i] = r.RejectsBy[i]-prevBy[i], r.RejectsBy[i]
 				}
+				var wq, wc uint64
+				for _, w := range whales {
+					wq += w.filled.Load()
+					wc += w.campaigns.Load()
+				}
+				r.WhaleQty, r.WhaleCampaigns, prevWhale, prevCamp = wq-prevWhale, wc-prevCamp, wq, wc
 				r.Sent, r.Fills, r.Rejects = sent-prevSent, fills-prevFills, rej-prevRej
 				prevSent, prevFills, prevRej, last = sent, fills, rej, now
 				cfg.Logger.Info("bots: " + r.String())

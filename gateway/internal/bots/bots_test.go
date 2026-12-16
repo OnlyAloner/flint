@@ -2,16 +2,19 @@ package bots
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"math"
 	"math/rand/v2"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/OnlyAloner/flint/gateway/internal/enginesim"
+	"github.com/OnlyAloner/flint/gateway/internal/wire"
 )
 
 func TestSwarmTradesAtTargetRate(t *testing.T) {
@@ -170,5 +173,135 @@ func TestPoissonTerminatesOnBadInput(t *testing.T) {
 		if k := poisson(r, m); k < 0 {
 			t.Fatalf("poisson(%v) = %d", m, k)
 		}
+	}
+}
+
+// syncBuf collects log output from several goroutines.
+type syncBuf struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *syncBuf) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuf) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+func TestWhalesWorkParentOrders(t *testing.T) {
+	for _, style := range []whaleStyle{whaleSlicer, whaleIceberg, whaleWall} {
+		t.Run(style.String(), func(t *testing.T) {
+			t.Parallel()
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			eng := enginesim.New(enginesim.Config{Symbols: 3, MaxPrice: 262144})
+			go eng.Serve(ln)
+			defer eng.Close()
+
+			var logs syncBuf
+			var mu sync.Mutex
+			var whaleQty, campaigns, sent, rejects uint64
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			defer cancel()
+			_ = Run(ctx, Config{
+				Addr:              ln.Addr().String(),
+				Symbols:           []Symbol{{1, 12000}, {2, 4550}, {3, 98000}},
+				MaxPrice:          262144,
+				Rate:              3000,
+				MakersPerSymbol:   3,
+				Takers:            2,
+				InformedPerSymbol: 1,
+				WhalesPerSymbol:   1,
+				WhaleIdle:         1500 * time.Millisecond,
+				Levels:            5,
+				ReportEvery:       time.Second,
+				Seed:              7,
+				Logger:            slog.New(slog.NewTextHandler(&logs, nil)),
+				whaleStyles:       []whaleStyle{style},
+			}, func(r Report) {
+				mu.Lock()
+				whaleQty += r.WhaleQty
+				campaigns += r.WhaleCampaigns
+				sent += r.Sent
+				rejects += r.Rejects
+				mu.Unlock()
+			})
+			mu.Lock()
+			defer mu.Unlock()
+			out := logs.String()
+			if campaigns == 0 || !strings.Contains(out, "whale: done") {
+				t.Fatalf("no whale campaign finished; log:\n%s", out)
+			}
+			if whaleQty == 0 {
+				t.Fatalf("whales filled nothing; log:\n%s", out)
+			}
+			for _, l := range strings.Split(out, "\n") {
+				if strings.Contains(l, "whale: done") {
+					t.Log(l)
+					var filled, of uint64
+					if i := strings.Index(l, "filled="); i >= 0 {
+						fmt.Sscanf(l[i:], "filled=%d of=%d", &filled, &of)
+					}
+					if of == 0 || filled > of {
+						t.Errorf("bad fill accounting: %s", l)
+					}
+				}
+			}
+			if !strings.Contains(out, "style="+style.String()) {
+				t.Fatalf("no %v campaign", style)
+			}
+			if rejects > sent/20 {
+				t.Errorf("%d rejects of %d messages", rejects, sent)
+			}
+		})
+	}
+}
+
+func TestWhaleChildrenRespectTheLimit(t *testing.T) {
+	feed := NewFeed("unused:0", []uint32{1}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	w := newWhale(&base{}, 1, feed, NewValue(4550, 262144, DefaultValueParams), 4550, time.Minute,
+		slog.New(slog.NewTextHandler(io.Discard, nil)), 1)
+	now := time.Now()
+	for _, side := range []wire.Side{wire.Buy, wire.Sell} {
+		w.c = &campaign{side: side, total: 1000, start: now, deadline: now.Add(time.Minute), limit: 4560}
+		if side == wire.Sell {
+			w.c.limit = 4540
+		}
+		for _, px := range []int64{1, 4530, 4540, 4550, 4560, 4570, 1 << 20} {
+			got := w.clampLimit(px)
+			if (side == wire.Buy && (got > 4560 || got > px)) || (side == wire.Sell && (got < 4540 || got < px)) || got < 1 {
+				t.Fatalf("%v clamp(%d) = %d", side, px, got)
+			}
+		}
+	}
+	// Far behind schedule: everything left over the time share is due now.
+	w.c = &campaign{side: wire.Buy, total: 1000, start: now.Add(-30 * time.Second), deadline: now.Add(30 * time.Second)}
+	if b := w.behind(now, &View{}); b < 390 || b > 410 {
+		t.Fatalf("behind = %d, want ~400 (80%% of half the parent)", b)
+	}
+}
+
+func TestValueNudge(t *testing.T) {
+	p := DefaultValueParams
+	p.Sigma, p.JumpProb = 1e-12, 0
+	v := NewValue(10000, 262144, p)
+	r := rand.New(rand.NewPCG(1, 1))
+	v.Nudge(0.002)
+	v.Nudge(math.NaN())
+	v.step(r, p)
+	if got := v.Get(); got < 10019 || got > 10021 {
+		t.Fatalf("after a +20 bp nudge value = %d, want ~10020", got)
+	}
+	v.step(r, p)
+	if got := v.Get(); got < 10019 || got > 10021 {
+		t.Fatalf("a nudge applied twice: %d", got)
 	}
 }

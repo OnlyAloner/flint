@@ -28,6 +28,7 @@ type Value struct {
 
 	ticks atomic.Int64
 	sigma atomic.Uint64 // float64 bits: current per-step volatility
+	nudge atomic.Int64  // pending log shift from other goroutines, in 1e-9 units
 }
 
 // ValueParams are per-step parameters (one step = ValueStep).
@@ -69,6 +70,15 @@ func NewValue(mid, maxPrice int64, p ValueParams) *Value {
 // Get returns the current value in ticks.
 func (v *Value) Get() int64 { return v.ticks.Load() }
 
+// Nudge shifts the value by a log return at its next step. It is how a
+// whale's meta-order leaves a permanent part of its impact: big, persistent
+// one-sided flow is itself information. Safe from any goroutine.
+func (v *Value) Nudge(logRet float64) {
+	if !math.IsNaN(logRet) && !math.IsInf(logRet, 0) {
+		v.nudge.Add(int64(math.Round(math.Max(-0.05, math.Min(0.05, logRet)) * 1e9)))
+	}
+}
+
 // Sigma returns the current per-step volatility (a log-return stdev).
 func (v *Value) Sigma() float64 { return math.Float64frombits(v.sigma.Load()) }
 
@@ -98,7 +108,7 @@ func (v *Value) step(r *rand.Rand, p ValueParams) {
 	omega := p.Sigma * p.Sigma * (1 - p.Alpha - p.Beta)
 	v.h = omega + p.Alpha*shock*shock + p.Beta*v.h
 	v.h = math.Min(v.h, 100*p.Sigma*p.Sigma) // keep a crash from exploding the variance
-	v.logv += shock - p.Revert*(v.logv-v.anchor)
+	v.logv += shock - p.Revert*(v.logv-v.anchor) + float64(v.nudge.Swap(0))*1e-9
 	v.logv = math.Min(math.Max(v.logv, v.lo), v.hi)
 	v.ticks.Store(int64(math.Round(math.Exp(v.logv))))
 	v.sigma.Store(math.Float64bits(math.Sqrt(v.h)))

@@ -21,6 +21,7 @@ type View struct {
 	BidQty, AskQty uint64
 	Last           int64   // last trade price, 0 before the first trade
 	Trades         uint64  // cumulative trade count (a Hawkes trigger)
+	Volume         uint64  // cumulative traded quantity (whales pace on it)
 	Flow           float64 // EWMA of trade signs, buy aggressor = +1, in [-1, 1]
 	VolBps         float64 // realized volatility of the mid, bp per √s (sampled every 0.5 s)
 	Ret1s          float64 // log return of the mid over ~1 s
@@ -60,6 +61,7 @@ type symFeed struct {
 	ready  bool
 	last   int64
 	trades uint64
+	volume uint64
 	flow   float64
 
 	// publisher-only state
@@ -112,7 +114,7 @@ func (f *Feed) Run(ctx context.Context) {
 
 func (sf *symFeed) publish(sample bool) {
 	sf.mu.Lock()
-	v := View{Ready: sf.ready, Last: sf.last, Trades: sf.trades, Flow: sf.flow}
+	v := View{Ready: sf.ready, Last: sf.last, Trades: sf.trades, Volume: sf.volume, Flow: sf.flow}
 	if lv := sf.book.Top(wire.Buy, 1); len(lv) > 0 {
 		v.Bid, v.BidQty = lv[0].Price, lv[0].Qty
 	}
@@ -181,6 +183,7 @@ func (h *feedHandler) OnTrade(m wire.Trade) {
 		sf.mu.Lock()
 		sf.last = m.Price
 		sf.trades++
+		sf.volume += m.Qty
 		sf.flow += 0.02 * (s - sf.flow)
 		sf.mu.Unlock()
 	}

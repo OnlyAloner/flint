@@ -195,6 +195,20 @@ generator, so the book and the tape show the stylized facts of real markets.
   Bouchaud et al.), which gives the hump-shaped depth profile, and cancelled
   after a random lifetime; some participants chase the last second, some fade
   it.
+- **Whales** work parent orders many times the book's depth over a minute or
+  two, then rest for a few minutes. A campaign is sized from the observed
+  volume (8–25 % participation), has a deadline and a limit price 15–50 bp
+  from arrival it will not pay past, and one of three styles: a *slicer*
+  (POV child IOCs, sometimes an opening block that sweeps several levels,
+  catching up on a time schedule when behind), an *iceberg* (a clip the size
+  of the touch, pegged to the best price and refreshed on every fill) or a
+  *wall* (one big resting order a few bp behind the touch, trailing the market
+  only when it runs away — never backing off when approached). Makers absorb
+  the one-sided flow and skew the price along; after the campaign informed
+  traders pull it back, except for half of the whale's slippage, which is
+  folded into the hidden value as permanent impact. Whales are not
+  informed: they pick a side at random, tilted to buy below the starting
+  price and sell above it.
 - **One shared market-data session** rebuilds L2 and publishes a view every
   2 ms. Realized volatility is measured on the mid sampled every 0.5 s: at
   tick frequency the bid-ask bounce of a wide spread looks like volatility,

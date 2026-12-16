@@ -6,7 +6,8 @@ browser, synthetic market makers and takers, and a live trading terminal.
 
 **Live demo: [flint.onlyalonery.uz](https://flint.onlyalonery.uz)** — an agent-based market
 (market makers with inventory risk, an uninformed crowd with clustered order
-flow, informed traders around a hidden value with news jumps) trades three
+flow, informed traders around a hidden value with news jumps, whales working
+big parent orders as slices, icebergs and walls) trades three
 instruments at ~3 M messages per second; you can place orders too
 (simulated, no real money). How the agents work: [`docs/DESIGN.md` §7](docs/DESIGN.md).
 
@@ -74,7 +75,7 @@ flow around a drifting mid — 57 % new orders (8 % marketable), 35 % cancels
 | SPSC ring push + pop | 2.4 ns |
 
 **Live demo**: one bot process (210 market makers with 20 quote levels each,
-8 crowd traders, 6 informed traders; ~7 cores) pushes **~3 M msg/s**
+8 crowd traders, 6 informed traders, 3 whales; ~7 cores) pushes **~3 M msg/s**
 through the engine over TCP, with conflated market data;
 matching p50 ~165 ns, p99 ~0.7–0.9 µs per input, with background snapshots
 every ~20 s. At low rates the per-input numbers are higher (hundreds of ns at
